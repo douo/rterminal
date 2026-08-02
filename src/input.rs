@@ -11,6 +11,8 @@ use gpui::{
 use serde_json::json;
 
 use crate::AgentTerminal;
+use crate::convenience::automation::AutomationAction;
+use crate::convenience::input_method;
 use crate::grid_cells::{
     cell_advance_cols, extract_selection_text, logical_col_for_visual_col, normalize_selection_col,
     row_text_without_wide_spacers, visual_extra_cols_before,
@@ -864,6 +866,8 @@ impl AgentTerminal {
             }),
         );
 
+        self.run_key_down_automations(event, window, cx);
+
         if is_zoom_in_shortcut(&event.keystroke) {
             self.debug.record_key_event();
             self.adjust_font_size(px(FONT_SIZE_STEP), window);
@@ -1034,6 +1038,53 @@ impl AgentTerminal {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn run_key_down_automations(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let actions = self
+            .convenience_state
+            .actions_for_key_down(&event.keystroke, event.is_held);
+        if actions.is_empty() {
+            return;
+        }
+
+        // 切换输入源会终止当前 IME 组合。先按项目既有语义提交模型里的 marked text，
+        // 再清理 AppKit 的组合状态，避免组合串丢失或在 prefix 之后重复提交。
+        self.commit_ime_marked_text();
+        input_method::discard_text_input_context_marked_text(window);
+
+        for action in actions {
+            match action {
+                AutomationAction::SelectInputSource { source_id } => {
+                    match input_method::select_input_source(&source_id) {
+                        Ok(()) => {
+                            self.trace_input(format!(
+                                "automation selected input source {source_id}"
+                            ));
+                        }
+                        Err(err) => {
+                            let message = format!(
+                                "automation failed to select input source {source_id}: {err}"
+                            );
+                            self.trace_input(&message);
+                            self.debug.set_error(message);
+                        }
+                    }
+                }
+            }
+        }
+
+        // TIS 的系统级选择和窗口自己的 NSTextInputContext 是两个状态面；选择后立即
+        // 同步窗口上下文，防止状态栏已是 ABC、实际下一键仍交给旧输入法处理。
+        input_method::sync_text_input_context_to_current_source(window, false);
+        window.invalidate_character_coordinates();
+        self.refresh_convenience_state(cx);
+        cx.notify();
     }
 
     pub(crate) fn on_key_up(

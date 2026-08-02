@@ -97,6 +97,8 @@ This is **not** intended to be a general-purpose terminal replacement. It is an 
 
 ### Input & Accessibility
 - Full keyboard input: printable text, Ctrl/Alt/Shift chords, function keys, special keys
+- `Ctrl+Z` switches the local macOS input source to ABC before forwarding the original
+  control byte, so local and remote tmux prefix commands start in Latin input mode
 - macOS IME integration via `NSTextInputClient` (Chinese/Japanese/Korean input)
 - Input-line shadow model synchronized to macOS Accessibility tree as `AXTextField`
 - Bidirectional AX bridge: external tools can read and modify the current command line

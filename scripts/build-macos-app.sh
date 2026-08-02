@@ -5,7 +5,30 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="${APP_NAME:-Agent Terminal}"
 APP_BUNDLE_NAME="${APP_NAME}.app"
-APP_ID="${APP_ID:-local.agent-terminal}"
+EXPECTED_APP_ID="local.agent-terminal"
+EXPECTED_CODESIGN_IDENTITY="074B6E7241401A25C5E71A32F951B7BEE07A9CAC"
+
+if [[ -n "${APP_ID:-}" && "$APP_ID" != "$EXPECTED_APP_ID" ]]; then
+    echo "refusing to change formal bundle id: expected $EXPECTED_APP_ID, got $APP_ID" >&2
+    exit 1
+fi
+APP_ID="$EXPECTED_APP_ID"
+
+# 正式版固定使用同一个本地证书。TCC 按 bundle id + designated requirement 识别应用；
+# 如果误用 ad-hoc 或另一张证书，重建后的应用会被当成新身份并再次索要辅助功能权限。
+# 允许调用方显式传入 identity 只是为了兼容既有命令，但值必须与正式 identity 一致。
+if [[ -n "${CODESIGN_IDENTITY:-}" && "$CODESIGN_IDENTITY" != "$EXPECTED_CODESIGN_IDENTITY" ]]; then
+    echo "refusing inconsistent codesign identity: expected $EXPECTED_CODESIGN_IDENTITY, got $CODESIGN_IDENTITY" >&2
+    exit 1
+fi
+CODESIGN_IDENTITY="$EXPECTED_CODESIGN_IDENTITY"
+
+AVAILABLE_CODESIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if [[ "$AVAILABLE_CODESIGN_IDENTITIES" != *"$CODESIGN_IDENTITY"* ]]; then
+    echo "required codesign identity is unavailable: $CODESIGN_IDENTITY" >&2
+    exit 1
+fi
+
 PROFILE="${PROFILE:-release}"
 TARGET_DIR="${TARGET_DIR:-$ROOT_DIR/target}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -98,12 +121,6 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# 签名（ENG-11）。本应用需要辅助功能（AX）权限，而 TCC 按代码签名记住授权：
-# - 设置 CODESIGN_IDENTITY 为真实证书（如 "Apple Development: ..."）时，签名的
-#   designated requirement 稳定，重建后 AX 授权保留；
-# - 未设置时退化为 ad-hoc 签名（`-`）：签名合法但 CDHash 每次构建都变，
-#   重建后仍需重新授权 AX——这是没有证书时的已知限制，不是 bug。
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 echo "Codesigning with identity: $CODESIGN_IDENTITY"
 codesign --force --deep --sign "$CODESIGN_IDENTITY" --identifier "$APP_ID" "$APP_DIR"
 

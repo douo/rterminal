@@ -10,6 +10,14 @@ pub(crate) fn current_input_mode() -> InputMode {
     platform::current_input_mode()
 }
 
+pub(crate) fn select_input_source(source_id: &str) -> Result<(), String> {
+    let source_id = source_id.trim();
+    if source_id.is_empty() {
+        return Err("input source id is empty".to_string());
+    }
+    platform::select_input_source(source_id)
+}
+
 pub(crate) fn sync_text_input_context_to_current_source(
     window: &gpui::Window,
     discard_marked_text: bool,
@@ -143,10 +151,15 @@ mod platform {
         static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
 
         fn TISCopyCurrentKeyboardInputSource() -> TISInputSourceRef;
+        fn TISCreateInputSourceList(
+            properties: CFDictionaryRef,
+            include_all_installed: u8,
+        ) -> CFArrayRef;
         fn TISGetInputSourceProperty(
             input_source: TISInputSourceRef,
             property_key: CFStringRef,
         ) -> CFTypeRef;
+        fn TISSelectInputSource(input_source: TISInputSourceRef) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -191,6 +204,45 @@ mod platform {
                     )
                 })
                 .unwrap_or(InputMode::Unknown)
+        }
+    }
+
+    pub(super) fn select_input_source(source_id: &str) -> Result<(), String> {
+        unsafe {
+            if current_input_source_snapshot()
+                .is_some_and(|snapshot| snapshot.source_id == source_id)
+            {
+                return Ok(());
+            }
+
+            // false 只枚举当前启用的输入源；一个未启用的输入源即使安装着，也不能被
+            // macOS 菜单正常选中，不应由终端偷偷启用。
+            let sources = TISCreateInputSourceList(ptr::null(), 0);
+            if sources.is_null() {
+                return Err("TISCreateInputSourceList returned null".to_string());
+            }
+
+            let count = CFArrayGetCount(sources);
+            for index in 0..count {
+                let source = CFArrayGetValueAtIndex(sources, index) as TISInputSourceRef;
+                let candidate = input_source_string_property(source, kTISPropertyInputSourceID);
+                if candidate.as_deref() != Some(source_id) {
+                    continue;
+                }
+
+                let status = TISSelectInputSource(source);
+                CFRelease(sources as CFTypeRef);
+                return if status == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "TISSelectInputSource failed for {source_id} with OSStatus {status}"
+                    ))
+                };
+            }
+
+            CFRelease(sources as CFTypeRef);
+            Err(format!("enabled input source not found: {source_id}"))
         }
     }
 
@@ -416,6 +468,12 @@ mod platform {
 
     pub(super) fn current_input_mode() -> InputMode {
         InputMode::Unknown
+    }
+
+    pub(super) fn select_input_source(source_id: &str) -> Result<(), String> {
+        Err(format!(
+            "selecting input source {source_id} is only supported on macOS"
+        ))
     }
 
     pub(super) fn sync_text_input_context_to_current_source(

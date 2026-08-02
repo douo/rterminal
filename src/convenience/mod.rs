@@ -1,3 +1,4 @@
+pub(crate) mod automation;
 pub(crate) mod cursor_indicator;
 pub(crate) mod input_method;
 
@@ -11,6 +12,7 @@ const INPUT_MODE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) struct ConvenienceState {
     input_mode: InputMode,
     last_input_mode_refresh_at: Option<Instant>,
+    automation_rules: automation::AutomationRules,
 }
 
 impl ConvenienceState {
@@ -18,6 +20,7 @@ impl ConvenienceState {
         let mut state = Self {
             input_mode: InputMode::Unknown,
             last_input_mode_refresh_at: None,
+            automation_rules: automation::AutomationRules::default(),
         };
         state.refresh_input_mode();
         state
@@ -25,6 +28,15 @@ impl ConvenienceState {
 
     pub(crate) fn input_mode(&self) -> InputMode {
         self.input_mode
+    }
+
+    pub(crate) fn actions_for_key_down(
+        &self,
+        keystroke: &gpui::Keystroke,
+        is_repeat: bool,
+    ) -> Vec<automation::AutomationAction> {
+        self.automation_rules
+            .actions_for_key_down(keystroke, is_repeat)
     }
 
     pub(crate) fn refresh_input_mode(&mut self) -> bool {

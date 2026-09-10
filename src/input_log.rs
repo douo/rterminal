@@ -69,6 +69,8 @@ impl InputLogger {
 
                     if let Ok(line) = serde_json::to_string(&Value::Object(payload)) {
                         let _ = writeln!(writer, "{line}");
+                        // 诊断时需实时读取；不要把最后几条 IME 事件留到退出才落盘。
+                        let _ = writer.flush();
                     }
                 }
                 let _ = writer.flush();

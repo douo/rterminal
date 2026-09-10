@@ -1126,8 +1126,11 @@ impl AgentTerminal {
         }
     }
 
-    pub(crate) fn log_input_event(&self, event: &str, fields: serde_json::Value) {
+    pub(crate) fn log_input_event(&self, event: &str, mut fields: serde_json::Value) {
         if let Some(logger) = &self.input_logger {
+            if let Some(fields) = fields.as_object_mut() {
+                fields.insert("alt_screen".into(), json!(self.snapshot.alt_screen));
+            }
             logger.log_event(event, fields);
         }
     }
@@ -1146,6 +1149,14 @@ impl AgentTerminal {
 
     pub(crate) fn apply_external_ax_input_state(&mut self, state: NativeAxInputState) -> bool {
         if self.snapshot.alt_screen {
+            self.log_input_event(
+                "ax_override_skipped",
+                json!({
+                    "reason": "alt_screen",
+                    "ax_line": self.input_log_text_value(&state.text),
+                    "ax_cursor_utf16": state.cursor_utf16,
+                }),
+            );
             return false;
         }
         if self.ime_marked_text.is_some() {
@@ -1590,6 +1601,17 @@ fn is_high_priority_control_bytes(bytes: &[u8]) -> bool {
     bytes[0] == 0x1b || bytes.iter().any(|byte| *byte < 0x20 || *byte == 0x7f)
 }
 
+// 组合选区只依赖本地 marked text，不依赖主屏/备用屏或 shell 输入行模型。
+fn ime_selection_for_marked_text(marked_text: Option<&str>) -> UTF16Selection {
+    let caret = marked_text
+        .map(|text| text.encode_utf16().count())
+        .unwrap_or(0);
+    UTF16Selection {
+        range: caret..caret,
+        reversed: false,
+    }
+}
+
 impl EntityInputHandler for AgentTerminal {
     fn text_for_range(
         &mut self,
@@ -1628,21 +1650,14 @@ impl EntityInputHandler for AgentTerminal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.snapshot.alt_screen {
-            None
-        } else {
-            // 组合期间光标停在 marked text 末尾（COR-15）：恒返回 0..0 会让 IME
-            // 在询问选区时得到"光标在组合串开头"的退化答案。
-            let caret = self
-                .ime_marked_text
-                .as_ref()
-                .map(|text| text.encode_utf16().count())
-                .unwrap_or(0);
-            Some(UTF16Selection {
-                range: caret..caret,
-                reversed: false,
-            })
-        }
+        // 这里描述本地组合串，不是 shell 输入行。tmux 的备用屏幕也需要有效
+        // 插入点；返回 None 会被 AppKit 转为 NSNotFound，影响听写启动。
+        let selection = ime_selection_for_marked_text(self.ime_marked_text.as_deref());
+        self.log_input_event(
+            "ime_selected_text_range",
+            json!({ "caret_utf16": selection.range.end }),
+        );
+        Some(selection)
     }
 
     fn marked_text_range(
@@ -1660,6 +1675,7 @@ impl EntityInputHandler for AgentTerminal {
         // 不是丢弃。某些输入法（以及切换输入源、系统强制结束组合）走的正是这条路
         // 收尾——此前那一整段拼音会静默消失。
         let committed = self.commit_ime_marked_text();
+        self.log_input_event("ime_unmark_text", json!({ "committed": committed }));
         self.trace_input(format!("ime unmark_text committed={committed}"));
         window.invalidate_character_coordinates();
         cx.notify();
@@ -1723,13 +1739,21 @@ impl EntityInputHandler for AgentTerminal {
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.trace_input(format!("ime replace_and_mark_text len={}", new_text.len()));
+        self.log_input_event(
+            "ime_replace_and_mark_text",
+            json!({
+                "text": self.input_log_text_value(new_text),
+                "replacement_range": format!("{:?}", range),
+                "selected_range": format!("{:?}", new_selected_range),
+            }),
+        );
         self.ime_marked_text = if new_text.is_empty() {
             None
         } else {
@@ -1803,10 +1827,30 @@ mod tests {
 
     use super::{
         ExternalFileDragState, FocusActivationMouseGuard, ax_text_matches_visible_input_context,
-        dropped_paths_text, encode_mouse_report, evaluate_paste_risk, probable_ascii_prefix_noise,
-        shell_escape_path, tail_chars_after_cursor,
+        dropped_paths_text, encode_mouse_report, evaluate_paste_risk,
+        ime_selection_for_marked_text, probable_ascii_prefix_noise, shell_escape_path,
+        tail_chars_after_cursor,
     };
     use alacritty_terminal::term::TermMode;
+
+    #[test]
+    fn ime_selection_has_valid_insertion_point_without_composition() {
+        for marked_text in [None, Some("")] {
+            let selection = ime_selection_for_marked_text(marked_text);
+            assert_eq!(selection.range, 0..0);
+            assert!(!selection.reversed);
+        }
+    }
+
+    #[test]
+    fn ime_selection_tracks_utf16_composition_and_resets_after_commit() {
+        for (marked_text, caret) in [("今天", 2), ("今天\u{1F600}", 4), ("abc", 3)] {
+            let selection = ime_selection_for_marked_text(Some(marked_text));
+            assert_eq!(selection.range, caret..caret);
+            assert!(!selection.reversed);
+        }
+        assert_eq!(ime_selection_for_marked_text(None).range, 0..0);
+    }
 
     /// 回归（COR-4）：光标回退按字符计，不按 UTF-16 单元、不按列宽。
     #[test]

@@ -92,8 +92,6 @@ impl DebugHttpConfig {
 }
 
 fn random_token() -> Option<String> {
-    use std::io::Read;
-
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -159,8 +157,9 @@ pub(crate) struct DebugCounters {
     http_requests: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct DebugState {
+    #[serde(skip)]
     started_at: Instant,
     listening_addr: Option<String>,
     shell: String,
@@ -171,21 +170,6 @@ pub(crate) struct DebugState {
     cursor_col: usize,
     screen_lines: Vec<String>,
     counters: DebugCounters,
-    last_error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct DebugStateSnapshot {
-    shell: String,
-    status: String,
-    note: Option<String>,
-    listening_addr: Option<String>,
-    grid_size: GridSize,
-    cursor_row: usize,
-    cursor_col: usize,
-    screen_lines: Vec<String>,
-    counters: DebugCounters,
-    uptime_ms: u128,
     last_error: Option<String>,
 }
 
@@ -288,21 +272,17 @@ impl SharedDebugState {
     }
 
     pub(crate) fn state_json(&self) -> String {
+        #[derive(Serialize)]
+        struct WithUptime<'a> {
+            #[serde(flatten)]
+            state: &'a DebugState,
+            uptime_ms: u128,
+        }
         let state = self.inner.lock();
-        let snapshot = DebugStateSnapshot {
-            shell: state.shell.clone(),
-            status: state.status.clone(),
-            note: state.note.clone(),
-            listening_addr: state.listening_addr.clone(),
-            grid_size: state.grid_size,
-            cursor_row: state.cursor_row,
-            cursor_col: state.cursor_col,
-            screen_lines: state.screen_lines.clone(),
-            counters: state.counters.clone(),
+        let snapshot = WithUptime {
+            state: &state,
             uptime_ms: state.started_at.elapsed().as_millis(),
-            last_error: state.last_error.clone(),
         };
-
         serde_json::to_string_pretty(&snapshot)
             .unwrap_or_else(|_| "{\"error\":\"serialize failed\"}".to_string())
     }
@@ -462,6 +442,27 @@ fn start_debug_http_server(
     spawn_debug_server_thread(registry, debug, None, config);
 }
 
+fn bind_debug_server(fixed_addr: Option<String>) -> Result<(Server, String), String> {
+    if let Some(addr) = fixed_addr {
+        return Server::http(&addr)
+            .map(|server| (server, addr.clone()))
+            .map_err(|err| format!("failed to start debug server on {addr}: {err}"));
+    }
+    let mut last_error = None;
+    for _ in DEBUG_HTTP_DEFAULT_PORT_START..=DEBUG_HTTP_DEFAULT_PORT_END {
+        let addr = next_default_debug_http_addr();
+        match Server::http(&addr) {
+            Ok(server) => return Ok((server, addr)),
+            Err(err) => last_error = Some(format!("failed to start debug server on {addr}: {err}")),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        format!(
+            "failed to start debug server in {DEBUG_HTTP_DEFAULT_HOST}:{DEBUG_HTTP_DEFAULT_PORT_START}-{DEBUG_HTTP_DEFAULT_PORT_END}"
+        )
+    }))
+}
+
 fn spawn_debug_server_thread(
     registry: Arc<DebugTabRegistry>,
     debug: SharedDebugState,
@@ -471,69 +472,29 @@ fn spawn_debug_server_thread(
     let _ = thread::Builder::new()
         .name("agent-debug-http".to_string())
         .spawn(move || {
-            let (server, addr) = match fixed_addr {
-                Some(addr) => match Server::http(&addr) {
-                    Ok(server) => (server, addr),
-                    Err(err) => {
-                        debug.set_error(format!("failed to start debug server on {addr}: {err}"));
-                        return;
-                    }
-                },
-                None => {
-                    let mut bound = None;
-                    let mut last_error = None;
-                    for _ in DEBUG_HTTP_DEFAULT_PORT_START..=DEBUG_HTTP_DEFAULT_PORT_END {
-                        let addr = next_default_debug_http_addr();
-                        match Server::http(&addr) {
-                            Ok(server) => {
-                                bound = Some((server, addr));
-                                break;
-                            }
-                            Err(err) => {
-                                last_error =
-                                    Some(format!("failed to start debug server on {addr}: {err}"));
-                            }
-                        }
-                    }
-                    match bound {
-                        Some(pair) => pair,
-                        None => {
-                            debug.set_error(last_error.unwrap_or_else(|| {
-                                format!(
-                                    "failed to start debug server in {DEBUG_HTTP_DEFAULT_HOST}:{}-{}",
-                                    DEBUG_HTTP_DEFAULT_PORT_START, DEBUG_HTTP_DEFAULT_PORT_END
-                                )
-                            }));
-                            return;
-                        }
-                    }
+            let (server, addr) = match bind_debug_server(fixed_addr) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug.set_error(err);
+                    return;
                 }
             };
-
             registry.set_listening_addr(addr.clone());
-            if should_log_debug_http_start() {
+            if env_flag_enabled(DEBUG_HTTP_LOG_ENV) {
                 eprintln!("debug http listening on http://{addr}");
             }
-
             for mut request in server.incoming_requests() {
                 let method = request.method().as_str().to_string();
                 let path = request.url().split('?').next().unwrap_or("/").to_string();
-
-                let response = match reject_unauthorized(&request, &config) {
-                    Some(rejection) => rejection,
-                    None => dispatch_debug_request(&registry, &mut request, &method, &path),
-                };
-
+                let response = reject_unauthorized(&request, &config).unwrap_or_else(|| {
+                    dispatch_debug_request(&registry, &mut request, &method, &path)
+                });
                 let _ = request.respond(response);
             }
         });
 }
 
-/// 按路径把请求路由到 tab 会话。
-///
-/// - `/debug/tabs` → 会话列表
-/// - `/debug/tabs/{id}/xxx` → 指定 tab
-/// - `/debug/xxx`（旧路径）→ 编号最小的存活 tab
+/// 按路径把请求路由到 tab 会话：`/debug/tabs`、`/debug/tabs/{id}/xxx`、旧路径 `/debug/xxx`。
 fn dispatch_debug_request(
     registry: &DebugTabRegistry,
     request: &mut tiny_http::Request,
@@ -541,40 +502,34 @@ fn dispatch_debug_request(
     path: &str,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     if method == "GET" && (path == "/debug/tabs" || path == "/debug/tabs/") {
-        return text_response(200, "application/json; charset=utf-8", registry.list_json());
+        return json_response(200, registry.list_json());
     }
 
-    if let Some(rest) = path.strip_prefix("/debug/tabs/") {
-        let (id_part, endpoint) = match rest.split_once('/') {
-            Some((id, endpoint)) => (id, endpoint),
-            None => (rest, ""),
-        };
+    let (session, mapped_path) = if let Some(rest) = path.strip_prefix("/debug/tabs/") {
+        let (id_part, endpoint) = rest.split_once('/').unwrap_or((rest, ""));
         let Ok(id) = id_part.parse::<u64>() else {
-            return text_response(404, "text/plain; charset=utf-8", "unknown tab\n");
+            return plain_response(404, "unknown tab\n");
         };
         let Some(session) = registry.get(id) else {
-            return text_response(404, "text/plain; charset=utf-8", "tab is gone\n");
+            return plain_response(404, "tab is gone\n");
         };
-        session.debug.record_http_request();
-        let mapped_path = format!("/debug/{}", endpoint.trim_end_matches('/'));
-        let mapped_path = mapped_path.trim_end_matches('/');
-        return handle_debug_request(
-            request,
-            method,
-            mapped_path,
-            &session.debug,
-            session.writer.as_ref(),
-        );
-    }
-
-    let Some(session) = registry.first() else {
-        return text_response(503, "text/plain; charset=utf-8", "no live tabs\n");
+        (
+            session,
+            format!("/debug/{}", endpoint.trim_end_matches('/'))
+                .trim_end_matches('/')
+                .to_string(),
+        )
+    } else {
+        let Some(session) = registry.first() else {
+            return plain_response(503, "no live tabs\n");
+        };
+        (session, path.to_string())
     };
     session.debug.record_http_request();
     handle_debug_request(
         request,
         method,
-        path,
+        &mapped_path,
         &session.debug,
         session.writer.as_ref(),
     )
@@ -617,11 +572,6 @@ fn next_default_debug_http_addr() -> String {
             )
         })
         .unwrap_or(DEBUG_HTTP_DEFAULT_PORT_START);
-    let port = if (DEBUG_HTTP_DEFAULT_PORT_START..=DEBUG_HTTP_DEFAULT_PORT_END).contains(&port) {
-        port
-    } else {
-        DEBUG_HTTP_DEFAULT_PORT_START
-    };
 
     format!("{DEBUG_HTTP_DEFAULT_HOST}:{port}")
 }
@@ -649,18 +599,16 @@ fn reject_unauthorized(
     config: &DebugHttpConfig,
 ) -> Option<Response<std::io::Cursor<Vec<u8>>>> {
     if !config.allow_remote && !host_is_loopback(request) {
-        return Some(text_response(
+        return Some(plain_response(
             403,
-            "text/plain; charset=utf-8",
             "forbidden: Host header must be loopback\n",
         ));
     }
 
     let provided = header_value(request, DEBUG_TOKEN_HEADER).unwrap_or_default();
     if !token_matches(&config.token, provided) {
-        return Some(text_response(
+        return Some(plain_response(
             401,
-            "text/plain; charset=utf-8",
             "unauthorized: missing or invalid X-Debug-Token\n",
         ));
     }
@@ -669,24 +617,17 @@ fn reject_unauthorized(
         .body_length()
         .is_some_and(|length| length as u64 > MAX_DEBUG_BODY_BYTES)
     {
-        return Some(text_response(
-            413,
-            "text/plain; charset=utf-8",
-            "payload too large\n",
-        ));
+        return Some(plain_response(413, "payload too large\n"));
     }
 
     None
 }
 
-fn should_log_debug_http_start() -> bool {
-    std::env::var(DEBUG_HTTP_LOG_ENV)
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+    })
 }
 
 /// 读取请求体时的硬上限。
@@ -700,6 +641,42 @@ fn bounded_reader(request: &mut tiny_http::Request) -> impl std::io::Read + '_ {
     std::io::Read::take(reader, MAX_DEBUG_BODY_BYTES)
 }
 
+fn inject_debug_body(
+    request: &mut tiny_http::Request,
+    debug: &SharedDebugState,
+    writer: Option<&DebugInputSink>,
+    label: &str,
+    prepend_ctrl_u: bool,
+    ok_message: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let Some(writer) = writer else {
+        return plain_response(503, "pty writer unavailable\n");
+    };
+
+    let mut payload = if prepend_ctrl_u {
+        vec![0x15]
+    } else {
+        Vec::new()
+    };
+    if let Err(err) = bounded_reader(request).read_to_end(&mut payload) {
+        debug.set_error(format!("failed to read {label} body: {err}"));
+        return plain_response(400, format!("invalid {label} body\n"));
+    }
+    if !prepend_ctrl_u && payload.is_empty() {
+        return plain_response(400, "input body is empty\n");
+    }
+
+    if writer.send(&payload) {
+        debug.record_bytes_to_pty(payload.len(), true);
+        plain_response(200, ok_message)
+    } else {
+        debug.set_error(format!(
+            "debug {label} rejected: the injection queue is full"
+        ));
+        plain_response(500, "failed to write to pty\n")
+    }
+}
+
 pub(crate) fn handle_debug_request(
     request: &mut tiny_http::Request,
     method: &str,
@@ -708,87 +685,49 @@ pub(crate) fn handle_debug_request(
     writer: Option<&DebugInputSink>,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     match (method, path) {
-        ("GET", "/debug") => text_response(
+        ("GET", "/debug") => plain_response(
             200,
-            "text/plain; charset=utf-8",
             "available endpoints:\nGET /debug/state\nGET /debug/screen\nPOST /debug/input (raw body)\nPOST /debug/replace-line (text body)\nPOST /debug/note (text body)\n",
         ),
-        ("GET", "/debug/state") => {
-            let json = debug.state_json();
-            text_response(200, "application/json; charset=utf-8", json)
-        }
-        ("GET", "/debug/screen") => {
-            let text = debug.screen_text();
-            text_response(200, "text/plain; charset=utf-8", text)
-        }
+        ("GET", "/debug/state") => json_response(200, debug.state_json()),
+        ("GET", "/debug/screen") => plain_response(200, debug.screen_text()),
         ("POST", "/debug/note") => {
             let mut body = String::new();
             if let Err(err) = bounded_reader(request).read_to_string(&mut body) {
                 debug.set_error(format!("failed to read note body: {err}"));
-                return text_response(400, "text/plain; charset=utf-8", "invalid note body\n");
+                return plain_response(400, "invalid note body\n");
             }
 
             let note = body.trim();
             if note.is_empty() {
                 debug.set_note(None);
-                text_response(200, "text/plain; charset=utf-8", "note cleared\n")
+                plain_response(200, "note cleared\n")
             } else {
                 debug.set_note(Some(note.to_string()));
-                text_response(200, "text/plain; charset=utf-8", "note set\n")
+                plain_response(200, "note set\n")
             }
         }
         ("POST", "/debug/input") => {
-            let Some(writer) = writer else {
-                return text_response(503, "text/plain; charset=utf-8", "pty writer unavailable\n");
-            };
-
-            let mut body = Vec::new();
-            if let Err(err) = bounded_reader(request).read_to_end(&mut body) {
-                debug.set_error(format!("failed to read input body: {err}"));
-                return text_response(400, "text/plain; charset=utf-8", "invalid input body\n");
-            }
-
-            if body.is_empty() {
-                return text_response(400, "text/plain; charset=utf-8", "input body is empty\n");
-            }
-
-            if writer.send(&body) {
-                debug.record_bytes_to_pty(body.len(), true);
-                text_response(200, "text/plain; charset=utf-8", "input injected\n")
-            } else {
-                debug.set_error("debug input rejected: the injection queue is full");
-                text_response(500, "text/plain; charset=utf-8", "failed to write to pty\n")
-            }
+            inject_debug_body(request, debug, writer, "input", false, "input injected\n")
         }
-        ("POST", "/debug/replace-line") => {
-            let Some(writer) = writer else {
-                return text_response(503, "text/plain; charset=utf-8", "pty writer unavailable\n");
-            };
-
-            let mut body = Vec::new();
-            if let Err(err) = bounded_reader(request).read_to_end(&mut body) {
-                debug.set_error(format!("failed to read replace-line body: {err}"));
-                return text_response(
-                    400,
-                    "text/plain; charset=utf-8",
-                    "invalid replace-line body\n",
-                );
-            }
-
-            let mut payload = Vec::with_capacity(body.len() + 1);
-            payload.push(0x15);
-            payload.extend_from_slice(&body);
-
-            if writer.send(&payload) {
-                debug.record_bytes_to_pty(payload.len(), true);
-                text_response(200, "text/plain; charset=utf-8", "input line replaced\n")
-            } else {
-                debug.set_error("debug replace-line rejected: the injection queue is full");
-                text_response(500, "text/plain; charset=utf-8", "failed to write to pty\n")
-            }
-        }
-        _ => text_response(404, "text/plain; charset=utf-8", "not found\n"),
+        ("POST", "/debug/replace-line") => inject_debug_body(
+            request,
+            debug,
+            writer,
+            "replace-line",
+            true,
+            "input line replaced\n",
+        ),
+        _ => plain_response(404, "not found\n"),
     }
+}
+
+fn plain_response(status: u16, body: impl Into<Vec<u8>>) -> Response<std::io::Cursor<Vec<u8>>> {
+    text_response(status, "text/plain; charset=utf-8", body)
+}
+
+fn json_response(status: u16, body: impl Into<Vec<u8>>) -> Response<std::io::Cursor<Vec<u8>>> {
+    text_response(status, "application/json; charset=utf-8", body)
 }
 
 fn text_response(
@@ -813,259 +752,73 @@ mod tests {
 
     const TEST_TOKEN: &str = "test-token";
 
-    fn test_config() -> DebugHttpConfig {
-        DebugHttpConfig::new(Some(TEST_TOKEN.to_string()), false).expect("explicit token")
-    }
-
-    #[test]
-    fn debug_http_serves_state_and_note() {
-        let addr = reserve_local_addr();
+    fn start_test_server(shell: &str, with_writer: bool) -> (String, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral address");
+        let addr = listener.local_addr().expect("read local addr").to_string();
+        drop(listener);
         let debug = SharedDebugState::new(
-            "test-shell".to_string(),
-            "connected".to_string(),
-            GridSize { cols: 80, rows: 24 },
-        );
-        start_debug_http_server_at_addr(debug.clone(), None, addr.clone(), test_config());
-
-        wait_for_server(&addr);
-
-        let state = send_http(&addr, get_request(&addr, "/debug/state", Some(TEST_TOKEN)));
-        assert!(state.contains("\"shell\": \"test-shell\""));
-        assert!(state.contains("\"status\": \"connected\""));
-
-        let note_response = send_http(
-            &addr,
-            post_request(&addr, "/debug/note", Some(TEST_TOKEN), "hello from test"),
-        );
-        assert!(note_response.contains("note set"));
-
-        let state_after_note =
-            send_http(&addr, get_request(&addr, "/debug/state", Some(TEST_TOKEN)));
-        assert!(state_after_note.contains("\"note\": \"hello from test\""));
-    }
-
-    #[test]
-    fn debug_http_injects_input_to_writer() {
-        let (addr, sink) = start_server_with_writer();
-
-        let payload = "echo injected\n";
-        let response = send_http(
-            &addr,
-            post_request(&addr, "/debug/input", Some(TEST_TOKEN), payload),
-        );
-        assert!(response.contains("input injected"));
-
-        wait_for_sink(&sink, payload.as_bytes());
-    }
-
-    #[test]
-    fn debug_http_replaces_input_line_in_writer() {
-        let (addr, sink) = start_server_with_writer();
-
-        let payload = "replace with this";
-        let response = send_http(
-            &addr,
-            post_request(&addr, "/debug/replace-line", Some(TEST_TOKEN), payload),
-        );
-        assert!(response.contains("input line replaced"));
-
-        let mut expected = Vec::from([0x15]);
-        expected.extend_from_slice(payload.as_bytes());
-        wait_for_sink(&sink, &expected);
-    }
-
-    /// 回归：曾经任何本机进程（以及任何网页，靠 CORS safelisted 的 text/plain POST）
-    /// 都能无认证往 PTY 注入字节。现在无 token 必须被拒，且**一个字节都不能落到 PTY**。
-    #[test]
-    fn debug_http_rejects_input_without_token() {
-        let (addr, sink) = start_server_with_writer();
-
-        let response = send_http(
-            &addr,
-            post_request(&addr, "/debug/input", None, "echo pwned\n"),
-        );
-        assert!(response.starts_with("HTTP/1.1 401"), "response: {response}");
-
-        assert_nothing_written(&sink, "unauthenticated request must not reach the PTY");
-    }
-
-    #[test]
-    fn debug_http_rejects_input_with_wrong_token() {
-        let (addr, sink) = start_server_with_writer();
-
-        let response = send_http(
-            &addr,
-            post_request(&addr, "/debug/input", Some("wrong-token"), "echo pwned\n"),
-        );
-        assert!(response.starts_with("HTTP/1.1 401"), "response: {response}");
-        assert_nothing_written(&sink, "wrong token must not reach the PTY");
-    }
-
-    /// 读端点同样要认证：/debug/state 会带回整屏文本。
-    #[test]
-    fn debug_http_rejects_state_without_token() {
-        let addr = reserve_local_addr();
-        let debug = SharedDebugState::new(
-            "secret-shell".to_string(),
-            "connected".to_string(),
-            GridSize { cols: 80, rows: 24 },
-        );
-        start_debug_http_server_at_addr(debug, None, addr.clone(), test_config());
-        wait_for_server(&addr);
-
-        let response = send_http(&addr, get_request(&addr, "/debug/state", None));
-        assert!(response.starts_with("HTTP/1.1 401"), "response: {response}");
-        assert!(
-            !response.contains("secret-shell"),
-            "screen state must not leak to unauthenticated callers"
-        );
-    }
-
-    /// DNS rebinding 防护：请求真的打到了本机，但 Host 头是攻击者的域名。
-    #[test]
-    fn debug_http_rejects_foreign_host_header() {
-        let (addr, sink) = start_server_with_writer();
-
-        let body = "echo pwned\n";
-        let response = send_http(
-            &addr,
-            format!(
-                "POST /debug/input HTTP/1.1\r\nHost: attacker.example.com\r\n\
-                 {DEBUG_TOKEN_HEADER}: {TEST_TOKEN}\r\nContent-Type: text/plain\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            ),
-        );
-        assert!(response.starts_with("HTTP/1.1 403"), "response: {response}");
-        assert!(
-            sink.lock().is_empty(),
-            "foreign Host must not reach the PTY"
-        );
-    }
-
-    #[test]
-    fn debug_http_rejects_oversized_body() {
-        let (addr, sink) = start_server_with_writer();
-
-        // 只声明超大 Content-Length，不真的发送——服务端应在读取之前就拒绝。
-        let response = send_http(
-            &addr,
-            format!(
-                "POST /debug/input HTTP/1.1\r\nHost: {addr}\r\n\
-                 {DEBUG_TOKEN_HEADER}: {TEST_TOKEN}\r\nContent-Type: text/plain\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
-                MAX_DEBUG_BODY_BYTES + 1
-            ),
-        );
-        assert!(response.starts_with("HTTP/1.1 413"), "response: {response}");
-        assert_nothing_written(&sink, "oversized body must not reach the PTY");
-    }
-
-    #[test]
-    fn debug_http_returns_404_for_unknown_path() {
-        let addr = reserve_local_addr();
-        let debug = SharedDebugState::new(
-            "test-shell".to_string(),
-            "connected".to_string(),
-            GridSize { cols: 80, rows: 24 },
-        );
-        start_debug_http_server_at_addr(debug, None, addr.clone(), test_config());
-        wait_for_server(&addr);
-
-        let response = send_http(&addr, get_request(&addr, "/debug/nope", Some(TEST_TOKEN)));
-        assert!(response.starts_with("HTTP/1.1 404"), "response: {response}");
-    }
-
-    #[test]
-    fn generated_token_is_not_predictable() {
-        let first = DebugHttpConfig::new(None, false).expect("/dev/urandom available");
-        let second = DebugHttpConfig::new(None, false).expect("/dev/urandom available");
-
-        assert_eq!(first.token().len(), 32);
-        assert!(first.token().chars().all(|ch| ch.is_ascii_hexdigit()));
-        assert_ne!(first.token(), second.token());
-    }
-
-    #[test]
-    fn blank_explicit_token_falls_back_to_random() {
-        let config = DebugHttpConfig::new(Some("   ".to_string()), false).expect("random fallback");
-        assert_eq!(config.token().len(), 32);
-    }
-
-    #[test]
-    fn token_comparison_rejects_mismatches() {
-        assert!(token_matches("abc", "abc"));
-        assert!(!token_matches("abc", "abd"));
-        assert!(!token_matches("abc", "ab"));
-        assert!(!token_matches("abc", "abcd"));
-        assert!(!token_matches("abc", ""));
-    }
-
-    #[test]
-    fn only_loopback_addresses_are_accepted_by_default() {
-        assert!(addr_is_loopback("127.0.0.1:37878"));
-        assert!(addr_is_loopback("localhost:37878"));
-        assert!(addr_is_loopback("[::1]:37878"));
-
-        // 这是 review 里的 S-2：把"任意命令执行"接口暴露到局域网。
-        assert!(!addr_is_loopback("0.0.0.0:8080"));
-        assert!(!addr_is_loopback("192.168.1.10:8080"));
-    }
-
-    fn start_server_with_writer() -> (String, Arc<Mutex<Vec<u8>>>) {
-        let addr = reserve_local_addr();
-        let debug = SharedDebugState::new(
-            "test-shell".to_string(),
+            shell.to_string(),
             "connected".to_string(),
             GridSize { cols: 80, rows: 24 },
         );
         let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let (input_sink, receiver) = DebugInputSink::channel();
-
-        // 模拟生产环境里主线程那一端：把投递过来的字节应用掉。
-        // 真实实现走 write_bytes + apply_terminal_bytes_to_input_line，
-        // 这里只需要证明"字节确实被投递出去了"。
-        {
-            let sink = sink.clone();
+        let input_sink = with_writer.then(|| {
+            let (tx, rx) = DebugInputSink::channel();
+            let sink_ref = sink.clone();
             thread::spawn(move || {
-                while let Ok(bytes) = receiver.recv_blocking() {
-                    sink.lock().extend_from_slice(&bytes);
+                while let Ok(bytes) = rx.recv_blocking() {
+                    sink_ref.lock().extend_from_slice(&bytes);
                 }
             });
+            tx
+        });
+        let config = DebugHttpConfig::new(Some(TEST_TOKEN.to_string()), false).unwrap();
+        start_debug_http_server_at_addr(debug, input_sink, addr.clone(), config);
+        for _ in 0..40 {
+            if TcpStream::connect(&addr).is_ok() {
+                return (addr, sink);
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-
-        start_debug_http_server_at_addr(debug, Some(input_sink), addr.clone(), test_config());
-        wait_for_server(&addr);
-        (addr, sink)
+        panic!("debug HTTP server did not start in time");
     }
 
-    fn get_request(addr: &str, path: &str, token: Option<&str>) -> String {
-        let auth = match token {
-            Some(token) => format!("{DEBUG_TOKEN_HEADER}: {token}\r\n"),
-            None => String::new(),
+    fn send_raw(addr: &str, raw: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to debug server");
+        stream.write_all(raw.as_bytes()).expect("send request");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read response");
+        resp
+    }
+
+    fn http(
+        addr: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> String {
+        let auth = token
+            .map(|t| format!("{DEBUG_TOKEN_HEADER}: {t}\r\n"))
+            .unwrap_or_default();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n"
+            ),
         };
-        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+        send_raw(addr, &req)
     }
 
-    fn post_request(addr: &str, path: &str, token: Option<&str>, body: &str) -> String {
-        let auth = match token {
-            Some(token) => format!("{DEBUG_TOKEN_HEADER}: {token}\r\n"),
-            None => String::new(),
-        };
-        format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: text/plain\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-    }
-
-    /// 反向断言：写入是投递到专职线程的异步操作（见 ROB-2），立刻检查空 sink 会
-    /// **假通过**——被拒的请求和"还没写完"的请求看起来一样。所以先给足时间窗口。
-    fn assert_nothing_written(sink: &Arc<Mutex<Vec<u8>>>, message: &str) {
+    fn assert_nothing_written(sink: &Arc<Mutex<Vec<u8>>>, msg: &str) {
         thread::sleep(Duration::from_millis(100));
-        assert!(sink.lock().is_empty(), "{message}");
+        assert!(sink.lock().is_empty(), "{msg}");
     }
 
     fn wait_for_sink(sink: &Arc<Mutex<Vec<u8>>>, expected: &[u8]) {
@@ -1075,40 +828,175 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!(
-            "debug bytes were not forwarded to PTY writer; got {:?}",
-            sink.lock()
+        panic!("debug bytes mismatch; got {:?}", sink.lock());
+    }
+
+    #[test]
+    fn debug_http_serves_state_and_note() {
+        let (addr, _) = start_test_server("test-shell", false);
+        let state = http(&addr, "GET", &addr, "/debug/state", Some(TEST_TOKEN), None);
+        assert!(
+            state.contains("\"shell\": \"test-shell\"")
+                && state.contains("\"status\": \"connected\"")
+        );
+        assert!(
+            http(
+                &addr,
+                "POST",
+                &addr,
+                "/debug/note",
+                Some(TEST_TOKEN),
+                Some("hello from test")
+            )
+            .contains("note set")
+        );
+        assert!(
+            http(&addr, "GET", &addr, "/debug/state", Some(TEST_TOKEN), None)
+                .contains("\"note\": \"hello from test\"")
         );
     }
 
-    fn reserve_local_addr() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral address");
-        let addr = listener.local_addr().expect("read local addr");
-        drop(listener);
-        addr.to_string()
+    #[test]
+    fn debug_http_injects_input_to_writer() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let payload = "echo injected\n";
+        assert!(
+            http(
+                &addr,
+                "POST",
+                &addr,
+                "/debug/input",
+                Some(TEST_TOKEN),
+                Some(payload)
+            )
+            .contains("input injected")
+        );
+        wait_for_sink(&sink, payload.as_bytes());
     }
 
-    fn wait_for_server(addr: &str) {
-        for _ in 0..40 {
-            if TcpStream::connect(addr).is_ok() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
+    #[test]
+    fn debug_http_replaces_input_line_in_writer() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let payload = "replace with this";
+        assert!(
+            http(
+                &addr,
+                "POST",
+                &addr,
+                "/debug/replace-line",
+                Some(TEST_TOKEN),
+                Some(payload)
+            )
+            .contains("input line replaced")
+        );
+        let mut expected = vec![0x15];
+        expected.extend_from_slice(payload.as_bytes());
+        wait_for_sink(&sink, &expected);
+    }
+
+    #[test]
+    fn debug_http_rejects_input_without_token() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let resp = http(
+            &addr,
+            "POST",
+            &addr,
+            "/debug/input",
+            None,
+            Some("echo pwned\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 401"), "response: {resp}");
+        assert_nothing_written(&sink, "unauthenticated request must not reach the PTY");
+    }
+
+    #[test]
+    fn debug_http_rejects_input_with_wrong_token() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let resp = http(
+            &addr,
+            "POST",
+            &addr,
+            "/debug/input",
+            Some("wrong-token"),
+            Some("echo pwned\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 401"), "response: {resp}");
+        assert_nothing_written(&sink, "wrong token must not reach the PTY");
+    }
+
+    #[test]
+    fn debug_http_rejects_state_without_token() {
+        let (addr, _) = start_test_server("secret-shell", false);
+        let resp = http(&addr, "GET", &addr, "/debug/state", None, None);
+        assert!(resp.starts_with("HTTP/1.1 401"), "response: {resp}");
+        assert!(!resp.contains("secret-shell"));
+    }
+
+    #[test]
+    fn debug_http_rejects_foreign_host_header() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let resp = http(
+            &addr,
+            "POST",
+            "attacker.example.com",
+            "/debug/input",
+            Some(TEST_TOKEN),
+            Some("echo pwned\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403"), "response: {resp}");
+        assert!(sink.lock().is_empty());
+    }
+
+    #[test]
+    fn debug_http_rejects_oversized_body() {
+        let (addr, sink) = start_test_server("test-shell", true);
+        let req = format!(
+            "POST /debug/input HTTP/1.1\r\nHost: {addr}\r\n{DEBUG_TOKEN_HEADER}: {TEST_TOKEN}\r\n\
+             Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_DEBUG_BODY_BYTES + 1
+        );
+        let resp = send_raw(&addr, &req);
+        assert!(resp.starts_with("HTTP/1.1 413"), "response: {resp}");
+        assert_nothing_written(&sink, "oversized body must not reach the PTY");
+    }
+
+    #[test]
+    fn debug_http_returns_404_for_unknown_path() {
+        let (addr, _) = start_test_server("test-shell", false);
+        let resp = http(&addr, "GET", &addr, "/debug/nope", Some(TEST_TOKEN), None);
+        assert!(resp.starts_with("HTTP/1.1 404"), "response: {resp}");
+    }
+
+    #[test]
+    fn generated_token_is_not_predictable() {
+        let first = DebugHttpConfig::new(None, false).unwrap();
+        let second = DebugHttpConfig::new(None, false).unwrap();
+        assert_eq!(first.token().len(), 32);
+        assert!(first.token().chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first.token(), second.token());
+    }
+
+    #[test]
+    fn blank_explicit_token_falls_back_to_random() {
+        let config = DebugHttpConfig::new(Some("   ".to_string()), false).unwrap();
+        assert_eq!(config.token().len(), 32);
+    }
+
+    #[test]
+    fn token_comparison_rejects_mismatches() {
+        assert!(token_matches("abc", "abc"));
+        for wrong in ["abd", "ab", "abcd", ""] {
+            assert!(!token_matches("abc", wrong));
         }
-        panic!("debug HTTP server did not start in time");
     }
 
-    fn send_http(addr: &str, request: String) -> String {
-        let mut stream = TcpStream::connect(addr).expect("connect to debug server");
-        stream
-            .write_all(request.as_bytes())
-            .expect("send request to debug server");
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read response from debug server");
-        response
+    #[test]
+    fn only_loopback_addresses_are_accepted_by_default() {
+        for ok in ["127.0.0.1:37878", "localhost:37878", "[::1]:37878"] {
+            assert!(addr_is_loopback(ok));
+        }
+        for bad in ["0.0.0.0:8080", "192.168.1.10:8080"] {
+            assert!(!addr_is_loopback(bad));
+        }
     }
 }

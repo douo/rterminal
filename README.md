@@ -112,6 +112,7 @@ This is **not** intended to be a general-purpose terminal replacement. It is an 
 - `Cmd+T` to open new tabs, `Cmd+W` to close
 - `Ctrl+Tab` / `Cmd+Shift+]` / `Cmd+Shift+[` for tab navigation
 - `Cmd+1` through `Cmd+0` for direct tab switching
+- Drag tabs in the tab bar or press `Cmd+Shift+Left` / `Cmd+Shift+Right` to reorder tabs
 - Snapshot tabs: `Cmd+Shift+S` captures a read-only, scrollable copy of the current terminal
 
 ### Appearance

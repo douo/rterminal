@@ -28,11 +28,7 @@ use gpui_platform::application;
 use crate::cli::parse_cli_options;
 pub(crate) use crate::input::AgentTerminalInputHandler;
 use crate::tabs::TerminalTabs;
-#[allow(unused_imports)]
-pub(crate) use crate::terminal::{
-    AgentTerminal, CellSnapshot, DEFAULT_FONT_SIZE, GridSize, ScreenSnapshot, compute_grid_size,
-    run_self_check, snapshot_to_lines,
-};
+pub(crate) use crate::terminal::{AgentTerminal, GridSize, run_self_check};
 
 actions!(
     agent_tui_menu,
@@ -43,6 +39,8 @@ actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        MoveTabLeft,
+        MoveTabRight,
         SwitchToTab1,
         SwitchToTab2,
         SwitchToTab3,
@@ -79,6 +77,8 @@ fn main() {
             KeyBinding::new("ctrl-shift-tab", PrevTab, None),
             KeyBinding::new("cmd-shift-]", NextTab, None),
             KeyBinding::new("cmd-shift-[", PrevTab, None),
+            KeyBinding::new("cmd-shift-left", MoveTabLeft, None),
+            KeyBinding::new("cmd-shift-right", MoveTabRight, None),
             KeyBinding::new("cmd-1", SwitchToTab1, None),
             KeyBinding::new("cmd-2", SwitchToTab2, None),
             KeyBinding::new("cmd-3", SwitchToTab3, None),
@@ -100,6 +100,8 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::action("Move Tab Left", MoveTabLeft),
+                MenuItem::action("Move Tab Right", MoveTabRight),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),

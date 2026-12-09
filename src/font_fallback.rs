@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -95,7 +96,9 @@ fn discover_terminal_fallback_families() -> Vec<String> {
 }
 
 fn terminal_fallback_families_from_db(db: &fontdb::Database) -> Vec<String> {
-    let mut candidates = Vec::new();
+    // 第一遍只读元数据按家族去重，每个家族选 1 个最接近常规字重的代表面，
+    // 避免对同家族 6–36 个字重反复 open/mmap/parse 字体文件。
+    let mut representative_faces: HashMap<String, (&str, fontdb::ID, bool, i32)> = HashMap::new();
     for face in db.faces() {
         let Some(family) = preferred_family_name(face) else {
             continue;
@@ -106,22 +109,32 @@ fn terminal_fallback_families_from_db(db: &fontdb::Database) -> Vec<String> {
         if family.starts_with('.') {
             continue;
         }
-        let Some((coverage_score, coverage_tie_breaker)) = glyph_coverage_score(db, face.id) else {
+        let style_tie = face_style_tie_breaker(face);
+        let key = family.to_ascii_lowercase();
+        representative_faces
+            .entry(key)
+            .and_modify(|existing| {
+                if style_tie > existing.3 {
+                    *existing = (family, face.id, face.monospaced, style_tie);
+                }
+            })
+            .or_insert((family, face.id, face.monospaced, style_tie));
+    }
+
+    let mut candidates = Vec::new();
+    for (family, face_id, monospaced, style_tie) in representative_faces.into_values() {
+        let Some((coverage_score, coverage_tie_breaker)) = glyph_coverage_score(db, face_id) else {
             continue;
         };
-        let score = family_name_score(&family, face.monospaced) + coverage_score;
+        let score = family_name_score(family, monospaced) + coverage_score;
         if score < 120 {
             continue;
         }
-
-        upsert_candidate(
-            &mut candidates,
-            FontCandidate {
-                family,
-                score,
-                tie_breaker: coverage_tie_breaker + face_style_tie_breaker(face),
-            },
-        );
+        candidates.push(FontCandidate {
+            family: family.to_string(),
+            score,
+            tie_breaker: coverage_tie_breaker + style_tie,
+        });
     }
 
     candidates.sort_by(|left, right| {
@@ -156,7 +169,7 @@ where
     fallbacks
 }
 
-fn preferred_family_name(face: &fontdb::FaceInfo) -> Option<String> {
+fn preferred_family_name(face: &fontdb::FaceInfo) -> Option<&str> {
     // 优先取英文家族名（DSP-14）：`families[0]` 在非英文 locale 下可能是本地化
     // 家族名（如「苹方-简」），交给 GPUI/CoreText 按名字解析存在失配风险；
     // 英文名（PingFang SC）才是稳定标识。没有英文名时再退回第一个非空名。
@@ -170,20 +183,7 @@ fn preferred_family_name(face: &fontdb::FaceInfo) -> Option<String> {
                 .iter()
                 .find(|(family, _)| !family.trim().is_empty())
         })
-        .map(|(family, _)| family.trim().to_string())
-}
-
-fn upsert_candidate(candidates: &mut Vec<FontCandidate>, candidate: FontCandidate) {
-    if let Some(existing) = candidates
-        .iter_mut()
-        .find(|existing| existing.family.eq_ignore_ascii_case(&candidate.family))
-    {
-        if (candidate.score, candidate.tie_breaker) > (existing.score, existing.tie_breaker) {
-            *existing = candidate;
-        }
-    } else {
-        candidates.push(candidate);
-    }
+        .map(|(family, _)| family.trim())
 }
 
 fn push_unique_family(fallbacks: &mut Vec<String>, family: &str) {
@@ -196,49 +196,53 @@ fn push_unique_family(fallbacks: &mut Vec<String>, family: &str) {
 }
 
 fn family_name_score(family: &str, monospaced: bool) -> i32 {
-    let normalized = family.to_ascii_lowercase();
+    let n = family.to_ascii_lowercase();
     let mut score = 0;
-
-    if normalized.contains("nerd font") {
-        score += 420;
+    for (needles, bonus) in [
+        (&["nerd font"][..], 420),
+        (&["powerline"], 360),
+        (
+            &[
+                "codicon",
+                "octicon",
+                "devicon",
+                "font awesome",
+                "material icon",
+            ],
+            320,
+        ),
+        (&["emoji"], 300),
+        (&["mono", "monospace"], 70),
+    ] {
+        if needles.iter().any(|needle| n.contains(needle)) {
+            score += bonus;
+        }
     }
-    if normalized.contains("powerline") {
-        score += 360;
-    }
-    if normalized.contains("codicon")
-        || normalized.contains("octicon")
-        || normalized.contains("devicon")
-        || normalized.contains("font awesome")
-        || normalized.contains("material icon")
-    {
-        score += 320;
-    }
-    if normalized.contains("emoji") {
-        score += 300;
-    }
-    if normalized.contains("sf symbols") {
-        score += 280;
-    } else if normalized.contains("symbol") {
-        score += 220;
-    }
-    if normalized.contains("mono") || normalized.contains("monospace") {
-        score += 70;
-    }
-    if monospaced {
-        score += 40;
-    }
-
-    score
+    score += if n.contains("sf symbols") {
+        280
+    } else if n.contains("symbol") {
+        220
+    } else {
+        0
+    };
+    score + if monospaced { 40 } else { 0 }
 }
 
 fn glyph_coverage_score(db: &fontdb::Database, id: fontdb::ID) -> Option<(i32, i32)> {
     db.with_face_data(id, |data, face_index| {
         let face = ttf_parser::Face::parse(data, face_index).ok()?;
+        // 含 CJK 文本字形的字体一律淘汰，先查 CJK 探针可第一时间短路跳过后续探测。
+        if CJK_TEXT_PROBES
+            .iter()
+            .any(|&probe| face.glyph_index(probe).is_some())
+        {
+            return None;
+        }
         terminal_symbol_coverage_score(GlyphCoverageHits {
             pua: count_glyph_hits(&face, PUA_PROBES),
             emoji: count_glyph_hits(&face, EMOJI_PROBES),
             symbol: count_glyph_hits(&face, SYMBOL_PROBES),
-            cjk_text: count_glyph_hits(&face, CJK_TEXT_PROBES),
+            cjk_text: 0,
         })
     })?
 }

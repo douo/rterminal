@@ -158,25 +158,16 @@ impl InputLineMirror {
     /// 用写向 PTY 的字节反推行内容变化（启发式，见 COR-10 / 战略决策 1）。
     pub(crate) fn apply_terminal_bytes(&mut self, bytes: &[u8]) {
         match bytes {
-            b"\r" => self.clear(),
-            [0x7f] => self.backspace_char(),
-            [0x08] => self.backspace_char(),        // Ctrl-H
-            [0x01] => self.move_cursor_to_start(),  // Ctrl-A
-            [0x05] => self.move_cursor_to_end(),    // Ctrl-E
-            [0x02] => self.move_cursor_left(),      // Ctrl-B
-            [0x06] => self.move_cursor_right(),     // Ctrl-F
-            [0x03] => self.clear(),                 // Ctrl-C
-            [0x04] => self.delete_char_at_cursor(), // Ctrl-D
-            [0x0b] => self.delete_to_end(),         // Ctrl-K
-            [0x17] => self.delete_previous_word(),  // Ctrl-W
-            [0x15] => self.clear(),                 // Ctrl-U clears current line in common shells.
-            b"\x1b[D" => self.move_cursor_left(),
-            b"\x1b[C" => self.move_cursor_right(),
-            b"\x1b[H" => self.move_cursor_to_start(),
-            b"\x1b[F" => self.move_cursor_to_end(),
-            b"\x1b[3~" => self.delete_char_at_cursor(),
-            b"\x1b\x7f" => self.delete_previous_word(), // Alt-Backspace
-            b"\x1bd" => self.delete_next_word(),        // Alt-D
+            b"\r" | [0x03] | [0x15] => self.clear(), // Enter / Ctrl-C / Ctrl-U
+            [0x7f] | [0x08] => self.backspace_char(), // Backspace / Ctrl-H
+            [0x01] | b"\x1b[H" => self.move_cursor_to_start(), // Ctrl-A / Home
+            [0x05] | b"\x1b[F" => self.move_cursor_to_end(), // Ctrl-E / End
+            [0x02] | b"\x1b[D" => self.move_cursor_left(), // Ctrl-B / Left
+            [0x06] | b"\x1b[C" => self.move_cursor_right(), // Ctrl-F / Right
+            [0x04] | b"\x1b[3~" => self.delete_char_at_cursor(), // Ctrl-D / Delete
+            [0x0b] => self.delete_to_end(),          // Ctrl-K
+            [0x17] | b"\x1b\x7f" => self.delete_previous_word(), // Ctrl-W / Alt-Backspace
+            b"\x1bd" => self.delete_next_word(),     // Alt-D
             _ => {
                 if bytes.first() == Some(&0x1b) {
                     return;

@@ -12,5 +12,5 @@ pub(crate) mod parser;
 pub(crate) mod pixel;
 
 pub(crate) use images::TerminalImages;
-pub(crate) use parser::{SixelStreamAction, SixelStreamParser};
+pub(crate) use parser::{SixelStreamActionRef, SixelStreamParser};
 pub(crate) use pixel::{PtyPixelSize, pty_pixel_size_for_grid};

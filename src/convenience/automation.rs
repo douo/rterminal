@@ -1,4 +1,4 @@
-use gpui::Keystroke;
+use gpui::{Keystroke, Modifiers};
 
 pub(crate) const LATIN_INPUT_SOURCE_ID: &str = "com.apple.keylayout.ABC";
 
@@ -14,45 +14,14 @@ pub(crate) struct AutomationRules {
 
 #[derive(Clone, Debug)]
 struct AutomationRule {
-    trigger: AutomationTrigger,
+    key: String,
+    modifiers: Modifiers,
     actions: Vec<AutomationAction>,
 }
 
-#[derive(Clone, Debug)]
-enum AutomationTrigger {
-    KeyDown(KeyChord),
-}
-
-#[derive(Clone, Debug)]
-struct KeyChord {
-    key: String,
-    control: bool,
-    alt: bool,
-    shift: bool,
-    platform: bool,
-    function: bool,
-}
-
-impl KeyChord {
-    fn control(key: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            control: true,
-            alt: false,
-            shift: false,
-            platform: false,
-            function: false,
-        }
-    }
-
+impl AutomationRule {
     fn matches(&self, keystroke: &Keystroke) -> bool {
-        let modifiers = keystroke.modifiers;
-        self.key.eq_ignore_ascii_case(&keystroke.key)
-            && self.control == modifiers.control
-            && self.alt == modifiers.alt
-            && self.shift == modifiers.shift
-            && self.platform == modifiers.platform
-            && self.function == modifiers.function
+        self.key.eq_ignore_ascii_case(&keystroke.key) && self.modifiers == keystroke.modifiers
     }
 }
 
@@ -70,13 +39,8 @@ impl AutomationRules {
 
         self.rules
             .iter()
-            .filter_map(|rule| match &rule.trigger {
-                AutomationTrigger::KeyDown(chord) if chord.matches(keystroke) => {
-                    Some(rule.actions.iter().cloned())
-                }
-                _ => None,
-            })
-            .flatten()
+            .filter(|rule| rule.matches(keystroke))
+            .flat_map(|rule| rule.actions.iter().cloned())
             .collect()
     }
 }
@@ -85,7 +49,8 @@ impl Default for AutomationRules {
     fn default() -> Self {
         Self {
             rules: vec![AutomationRule {
-                trigger: AutomationTrigger::KeyDown(KeyChord::control("z")),
+                key: "z".to_string(),
+                modifiers: Modifiers::control(),
                 actions: vec![AutomationAction::SelectInputSource {
                     source_id: LATIN_INPUT_SOURCE_ID.to_string(),
                 }],

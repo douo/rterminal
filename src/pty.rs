@@ -11,11 +11,13 @@ pub(crate) type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
 const DEFAULT_CHILD_TERM: &str = "xterm-256color";
 
-/// PTY 输出通道能缓冲多少个读块（每块最多 8 KB），即最多约 8 MB。
+/// PTY 输出通道能缓冲多少个读块（每块最多 32 KB），即最多约 8 MB。
 ///
 /// 定得足够大，让正常的突发输出不至于把 reader 线程按住；又足够小，让洪泛场景下
 /// 内存有上界。
-const PTY_OUTPUT_CHANNEL_CAPACITY: usize = 1024;
+const PTY_READ_BUFFER_SIZE: usize = 32 * 1024;
+const PTY_OUTPUT_CHANNEL_CAPACITY: usize = 256;
+const PTY_RECYCLE_POOL_CAPACITY: usize = 16;
 
 /// 待写队列深度。足够吸收大粘贴与突发按键，又不会在写侧长期堵住时无限堆积。
 const PTY_WRITE_QUEUE_CAPACITY: usize = 4096;
@@ -25,6 +27,7 @@ pub(crate) struct PtySession {
     pub(crate) writer: SharedPtyWriter,
     pub(crate) child: Arc<Mutex<Box<dyn Child + Send>>>,
     pub(crate) output_rx: Receiver<Vec<u8>>,
+    pub(crate) recycle_tx: async_channel::Sender<Vec<u8>>,
     pub(crate) shell: String,
 }
 
@@ -74,14 +77,18 @@ impl PtySession {
         // 子进程最终在 write 上阻塞，这正是终端该有的行为。
         // 上限 = PTY_OUTPUT_CHANNEL_CAPACITY × 8 KB 读缓冲。
         let (tx, rx) = async_channel::bounded(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (recycle_tx, recycle_rx) = async_channel::bounded::<Vec<u8>>(PTY_RECYCLE_POOL_CAPACITY);
         thread::spawn(move || {
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; PTY_READ_BUFFER_SIZE];
             loop {
                 match reader.read(&mut buf) {
                     // 真正的 EOF：子进程关掉了它那一端。
                     Ok(0) => break,
                     Ok(read) => {
-                        if tx.send_blocking(buf[..read].to_vec()).is_err() {
+                        let mut out = recycle_rx.try_recv().unwrap_or_default();
+                        out.clear();
+                        out.extend_from_slice(&buf[..read]);
+                        if tx.send_blocking(out).is_err() {
                             // 接收端已经没了（tab 关闭），正常收摊。
                             break;
                         }
@@ -105,6 +112,7 @@ impl PtySession {
             writer,
             child: Arc::new(Mutex::new(child)),
             output_rx: rx,
+            recycle_tx,
             shell,
         })
     }
@@ -143,8 +151,17 @@ impl PtyWriteHandle {
         let _ = thread::Builder::new()
             .name("agent-pty-writer".to_string())
             .spawn(move || {
+                let mut batch = Vec::new();
                 while let Ok(bytes) = receiver.recv_blocking() {
-                    if let Err(err) = write_to_pty(&writer, &bytes) {
+                    batch.clear();
+                    batch.extend_from_slice(&bytes);
+                    while batch.len() < 64 * 1024 {
+                        match receiver.try_recv() {
+                            Ok(more) => batch.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
+                    }
+                    if let Err(err) = write_to_pty(&writer, &batch) {
                         eprintln!("pty write failed: {err:#}");
                         break;
                     }
@@ -182,6 +199,38 @@ fn child_term() -> String {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_CHILD_TERM.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn recording_writer() -> (SharedPtyWriter, Arc<Mutex<Vec<u8>>>) {
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let writer: SharedPtyWriter = Arc::new(Mutex::new(Box::new(RecordingWriter(recorded.clone()))));
+    (writer, recorded)
+}
+
+#[cfg(test)]
+pub(crate) fn wait_for_recorded_bytes(recorded: &Arc<Mutex<Vec<u8>>>, expected: &[u8]) {
+    for _ in 0..200 {
+        if recorded.lock().as_slice() == expected {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!(
+        "bytes arrived out of order or not at all: expected {:?}, got {:?}",
+        expected,
+        recorded.lock()
+    );
 }
 
 #[cfg(test)]
@@ -240,54 +289,23 @@ mod tests {
 
     #[test]
     fn writes_reach_the_pty_in_order() {
-        let recorded = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer: SharedPtyWriter = Arc::new(Mutex::new(Box::new(RecordingWriter {
-            recorded: recorded.clone(),
-        })));
+        let (writer, recorded) = recording_writer();
         let handle = PtyWriteHandle::spawn(writer);
 
         // 顺序对转义序列是硬要求（也决定 DSR 应答相对普通输入的位置）。
         for chunk in [b"\x1b[".as_slice(), b"1;4", b"R"] {
             assert!(handle.write(chunk));
         }
-
-        for _ in 0..200 {
-            if recorded.lock().as_slice() == b"\x1b[1;4R" {
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!(
-            "bytes arrived out of order or not at all: {:?}",
-            recorded.lock()
-        );
+        wait_for_recorded_bytes(&recorded, b"\x1b[1;4R");
     }
 
     #[test]
     fn empty_writes_are_accepted_without_touching_the_pty() {
-        let recorded = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer: SharedPtyWriter = Arc::new(Mutex::new(Box::new(RecordingWriter {
-            recorded: recorded.clone(),
-        })));
+        let (writer, recorded) = recording_writer();
         let handle = PtyWriteHandle::spawn(writer);
 
         assert!(handle.write(b""));
         thread::sleep(Duration::from_millis(50));
         assert!(recorded.lock().is_empty());
-    }
-
-    struct RecordingWriter {
-        recorded: Arc<Mutex<Vec<u8>>>,
-    }
-
-    impl Write for RecordingWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.recorded.lock().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 }

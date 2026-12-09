@@ -44,43 +44,20 @@ pub(crate) fn encode_keystroke_with_mode(
 
 fn encode_special_keystroke(keystroke: &gpui::Keystroke) -> Option<Vec<u8>> {
     let key = keystroke.key.as_str();
-    let modifiers = keystroke.modifiers;
-    let has_modifiers = modifiers.shift || modifiers.alt || modifiers.control;
+    let m = keystroke.modifiers;
 
-    if !has_modifiers {
+    if !m.shift && !m.alt && !m.control {
         return match key {
             "space" => Some(vec![b' ']),
             "enter" => Some(vec![b'\r']),
             "tab" => Some(vec![b'\t']),
             "backspace" => Some(vec![0x7f]),
             "escape" => Some(vec![0x1b]),
-            "left" => Some(b"\x1b[D".to_vec()),
-            "right" => Some(b"\x1b[C".to_vec()),
-            "up" => Some(b"\x1b[A".to_vec()),
-            "down" => Some(b"\x1b[B".to_vec()),
-            "home" => Some(b"\x1b[H".to_vec()),
-            "end" => Some(b"\x1b[F".to_vec()),
-            "insert" => Some(b"\x1b[2~".to_vec()),
-            "delete" => Some(b"\x1b[3~".to_vec()),
-            "pageup" => Some(b"\x1b[5~".to_vec()),
-            "pagedown" => Some(b"\x1b[6~".to_vec()),
-            "f1" => Some(b"\x1bOP".to_vec()),
-            "f2" => Some(b"\x1bOQ".to_vec()),
-            "f3" => Some(b"\x1bOR".to_vec()),
-            "f4" => Some(b"\x1bOS".to_vec()),
-            "f5" => Some(b"\x1b[15~".to_vec()),
-            "f6" => Some(b"\x1b[17~".to_vec()),
-            "f7" => Some(b"\x1b[18~".to_vec()),
-            "f8" => Some(b"\x1b[19~".to_vec()),
-            "f9" => Some(b"\x1b[20~".to_vec()),
-            "f10" => Some(b"\x1b[21~".to_vec()),
-            "f11" => Some(b"\x1b[23~".to_vec()),
-            "f12" => Some(b"\x1b[24~".to_vec()),
-            _ => None,
+            _ => functional_key_spec(key).map(|(_, _, seq)| seq.to_vec()),
         };
     }
 
-    match (key, modifiers.shift, modifiers.alt, modifiers.control) {
+    match (key, m.shift, m.alt, m.control) {
         ("tab", true, false, false) => return Some(b"\x1b[Z".to_vec()),
         ("enter", true, false, false) => return Some(vec![b'\n']),
         ("enter", false, true, false) => return Some(vec![0x1b, b'\r']),
@@ -90,39 +67,26 @@ fn encode_special_keystroke(keystroke: &gpui::Keystroke) -> Option<Vec<u8>> {
         _ => {}
     }
 
-    if let Some(bytes) = encode_modified_special_key(key, modifier_code(keystroke)) {
+    if let Some(bytes) = encode_functional_key(key, modifier_code(m), None) {
         return Some(bytes);
     }
 
-    // On macOS with Option-as-Meta enabled, the system may still surface
-    // key_char as a transformed glyph (e.g. Option+W -> ∑). For terminal
-    // Meta bindings we want the physical printable key instead.
-    if modifiers.alt && !modifiers.control {
-        if key.chars().count() == 1
-            && key.is_ascii()
-            && keystroke
-                .key_char
-                .as_ref()
-                .is_some_and(|value| !value.is_empty() && !value.is_ascii())
-        {
-            let mut bytes = vec![0x1b];
-            bytes.extend_from_slice(key.as_bytes());
-            return Some(bytes);
-        }
-
-        if let Some(key_char) = keystroke
+    // macOS Option-as-Meta 会把 key_char 变成 Option 变体字形（如 Option+W -> ∑），
+    // 终端 Meta 绑定优先使用物理 ASCII 键名。
+    if m.alt && !m.control {
+        let kc = keystroke
             .key_char
-            .as_ref()
-            .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
-        {
-            let mut bytes = vec![0x1b];
-            bytes.extend_from_slice(key_char.as_bytes());
-            return Some(bytes);
-        }
-
-        if key.chars().count() == 1 {
-            let mut bytes = vec![0x1b];
-            bytes.extend_from_slice(key.as_bytes());
+            .as_deref()
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control));
+        let meta_text = if key.len() == 1 && kc.is_some_and(|v| !v.is_ascii()) {
+            Some(key)
+        } else {
+            kc.or_else(|| (key.chars().count() == 1).then_some(key))
+        };
+        if let Some(text) = meta_text {
+            let mut bytes = Vec::with_capacity(1 + text.len());
+            bytes.push(0x1b);
+            bytes.extend_from_slice(text.as_bytes());
             return Some(bytes);
         }
     }
@@ -135,75 +99,47 @@ fn encode_kitty_keystroke(
     mode: TermMode,
     event_type: KittyKeyEventType,
 ) -> Option<Vec<u8>> {
-    if event_type != KittyKeyEventType::Press && !mode.contains(TermMode::REPORT_EVENT_TYPES) {
-        return None;
-    }
-
-    if keystroke.is_ime_in_progress() {
+    if (event_type != KittyKeyEventType::Press && !mode.contains(TermMode::REPORT_EVENT_TYPES))
+        || keystroke.is_ime_in_progress()
+    {
         return None;
     }
 
     let key = keystroke.key.as_str();
+    let mods = modifier_code(keystroke.modifiers);
     let report_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
     let disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
     let report_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
 
     if report_all {
-        if let Some(bytes) = encode_kitty_csi_u(keystroke, mode, event_type) {
-            return Some(bytes);
-        }
-        return encode_kitty_functional_key(
-            key,
-            modifier_code(keystroke),
-            report_events,
-            event_type,
-        );
+        return encode_kitty_csi_u(keystroke, mode, event_type)
+            .or_else(|| encode_functional_key(key, mods, report_events.then_some(event_type)));
     }
-
     if report_events && event_type != KittyKeyEventType::Press {
-        if let Some(bytes) =
-            encode_kitty_functional_key(key, modifier_code(keystroke), true, event_type)
-        {
-            return Some(bytes);
-        }
-        // REPORT_EVENT_TYPES 要求**所有**键的 release/repeat 都以 CSI-u 上报，
-        // 包括可打印键（COR-12）：此前 'a' 的 release 在仅
-        // DISAMBIGUATE+REPORT_EVENT_TYPES 时被静默丢弃，应用端press/release 无法配对。
-        if let Some(bytes) = encode_kitty_csi_u(keystroke, mode, event_type) {
-            return Some(bytes);
-        }
+        // REPORT_EVENT_TYPES 要求所有键（含可打印键）的 release/repeat 都上报（COR-12）。
+        return encode_functional_key(key, mods, Some(event_type))
+            .or_else(|| encode_kitty_csi_u(keystroke, mode, event_type));
     }
-
     if disambiguate && should_disambiguate_as_csi_u(keystroke) {
         return encode_kitty_csi_u(keystroke, mode, event_type);
     }
-
-    if report_events
-        && event_type == KittyKeyEventType::Press
-        && let Some(bytes) =
-            encode_kitty_functional_key(key, modifier_code(keystroke), true, event_type)
-    {
-        return Some(bytes);
+    if report_events && event_type == KittyKeyEventType::Press {
+        return encode_functional_key(key, mods, Some(event_type));
     }
-
     None
 }
 
 fn should_disambiguate_as_csi_u(keystroke: &gpui::Keystroke) -> bool {
     let key = keystroke.key.as_str();
-    let modifiers = keystroke.modifiers;
-
+    let m = keystroke.modifiers;
     if key == "escape" {
         return true;
     }
-
-    // Shift alone is deliberately excluded: Shift+Tab has an unambiguous legacy
-    // encoding (CSI Z), so disambiguate mode has no reason to promote it to CSI-u.
+    // Shift+Tab 有无歧义 legacy 编码 CSI Z，不提升为 CSI-u。
     if matches!(key, "tab" | "enter" | "backspace") {
-        return modifiers.control || modifiers.alt;
+        return m.control || m.alt;
     }
-
-    (modifiers.alt || modifiers.control) && kitty_key_code(keystroke).is_some()
+    (m.alt || m.control) && kitty_key_code(keystroke).is_some()
 }
 
 fn encode_kitty_csi_u(
@@ -211,219 +147,112 @@ fn encode_kitty_csi_u(
     mode: TermMode,
     event_type: KittyKeyEventType,
 ) -> Option<Vec<u8>> {
-    let key_code = kitty_key_code(keystroke)?;
-    let first_field = kitty_key_code_field(keystroke, key_code, mode);
-    let modifier_field = kitty_modifier_field(modifier_code(keystroke), mode, event_type);
-    let text_field = kitty_associated_text_field(keystroke, mode, event_type);
+    use std::fmt::Write as _;
 
-    let mut seq = format!("\x1b[{first_field};{modifier_field}");
-    if let Some(text_field) = text_field {
-        seq.push(';');
-        seq.push_str(&text_field);
+    let key_code = kitty_key_code(keystroke)?;
+    let mut seq = String::with_capacity(24);
+    let _ = write!(&mut seq, "\x1b[{key_code}");
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS)
+        && keystroke.modifiers.shift
+        && let Some(shifted) = single_non_control_key_char(keystroke).map(|c| c as u32)
+        && shifted != key_code
+    {
+        let _ = write!(&mut seq, ":{shifted}");
+    }
+    let _ = write!(&mut seq, ";{}", modifier_code(keystroke.modifiers));
+    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+        let _ = write!(&mut seq, ":{}", event_type as u8 + 1);
+    }
+    // kitty 规范：associated text 不随 release 上报（COR-12）。
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC | TermMode::REPORT_ASSOCIATED_TEXT)
+        && event_type != KittyKeyEventType::Release
+        && let Some(text) = keystroke.key_char.as_deref()
+        && !text.is_empty()
+        && !text.chars().any(char::is_control)
+    {
+        for (i, ch) in text.chars().enumerate() {
+            let _ = write!(&mut seq, "{}{}", if i == 0 { ';' } else { ':' }, ch as u32);
+        }
     }
     seq.push('u');
     Some(seq.into_bytes())
 }
 
 fn kitty_key_code(keystroke: &gpui::Keystroke) -> Option<u32> {
-    match keystroke.key.as_str() {
-        "escape" => return Some(27),
-        "enter" => return Some(13),
-        "tab" => return Some(9),
-        "backspace" => return Some(127),
-        "space" => return Some(32),
-        "shift" => return Some(57441),
-        "control" | "ctrl" => return Some(57442),
-        "alt" | "option" => return Some(57443),
-        "super" | "cmd" | "command" => return Some(57444),
-        _ => {}
-    }
-
-    let mut key_chars = keystroke.key.chars();
-    if let (Some(ch), None) = (key_chars.next(), key_chars.next()) {
-        return Some(normalize_key_code_char(ch) as u32);
-    }
-
-    let key_char = keystroke.key_char.as_deref()?;
-    let mut chars = key_char.chars();
-    let ch = chars.next()?;
-    if chars.next().is_none() && !ch.is_control() {
-        return Some(normalize_key_code_char(ch) as u32);
-    }
-
-    None
-}
-
-fn normalize_key_code_char(ch: char) -> char {
-    if ch.is_ascii_alphabetic() {
-        ch.to_ascii_lowercase()
-    } else {
-        ch
-    }
-}
-
-fn kitty_key_code_field(keystroke: &gpui::Keystroke, key_code: u32, mode: TermMode) -> String {
-    if !mode.contains(TermMode::REPORT_ALTERNATE_KEYS) || !keystroke.modifiers.shift {
-        return key_code.to_string();
-    }
-
-    let Some(shifted) = shifted_single_codepoint(keystroke) else {
-        return key_code.to_string();
+    let named = match keystroke.key.as_str() {
+        "escape" => 27,
+        "enter" => 13,
+        "tab" => 9,
+        "backspace" => 127,
+        "space" => 32,
+        "shift" => 57441,
+        "control" | "ctrl" => 57442,
+        "alt" | "option" => 57443,
+        "super" | "cmd" | "command" => 57444,
+        _ => {
+            let ch =
+                single_char(&keystroke.key).or_else(|| single_non_control_key_char(keystroke))?;
+            return Some(ch.to_ascii_lowercase() as u32);
+        }
     };
-
-    if shifted == key_code {
-        key_code.to_string()
-    } else {
-        format!("{key_code}:{shifted}")
-    }
+    Some(named)
 }
 
-fn shifted_single_codepoint(keystroke: &gpui::Keystroke) -> Option<u32> {
-    let value = keystroke.key_char.as_deref()?;
-    let mut chars = value.chars();
+fn single_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
     let ch = chars.next()?;
-    if chars.next().is_none() && !ch.is_control() {
-        Some(ch as u32)
-    } else {
-        None
-    }
+    chars.next().is_none().then_some(ch)
 }
 
-fn kitty_modifier_field(
-    modifier_code: u8,
-    mode: TermMode,
-    event_type: KittyKeyEventType,
-) -> String {
-    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
-        format!("{modifier_code}:{}", kitty_event_type_code(event_type))
-    } else {
-        modifier_code.to_string()
-    }
+fn single_non_control_key_char(keystroke: &gpui::Keystroke) -> Option<char> {
+    single_char(keystroke.key_char.as_deref()?).filter(|ch| !ch.is_control())
 }
 
-fn kitty_event_type_code(event_type: KittyKeyEventType) -> u8 {
-    match event_type {
-        KittyKeyEventType::Press => 1,
-        KittyKeyEventType::Repeat => 2,
-        KittyKeyEventType::Release => 3,
-    }
+/// 功能键/方向键的唯一规范表：`(modified_param, modified_suffix, unmodified_seq)`。
+/// 带修饰 F3 用 xterm 的 `CSI 13;m~` 避开与 DSR `CSI 1;mR` 冲突（COR-12）。
+fn functional_key_spec(key: &str) -> Option<(u8, char, &'static [u8])> {
+    Some(match key {
+        "up" => (1, 'A', b"\x1b[A"),
+        "down" => (1, 'B', b"\x1b[B"),
+        "right" => (1, 'C', b"\x1b[C"),
+        "left" => (1, 'D', b"\x1b[D"),
+        "home" => (1, 'H', b"\x1b[H"),
+        "end" => (1, 'F', b"\x1b[F"),
+        "insert" => (2, '~', b"\x1b[2~"),
+        "delete" => (3, '~', b"\x1b[3~"),
+        "pageup" => (5, '~', b"\x1b[5~"),
+        "pagedown" => (6, '~', b"\x1b[6~"),
+        "f1" => (1, 'P', b"\x1bOP"),
+        "f2" => (1, 'Q', b"\x1bOQ"),
+        "f3" => (13, '~', b"\x1bOR"),
+        "f4" => (1, 'S', b"\x1bOS"),
+        "f5" => (15, '~', b"\x1b[15~"),
+        "f6" => (17, '~', b"\x1b[17~"),
+        "f7" => (18, '~', b"\x1b[18~"),
+        "f8" => (19, '~', b"\x1b[19~"),
+        "f9" => (20, '~', b"\x1b[20~"),
+        "f10" => (21, '~', b"\x1b[21~"),
+        "f11" => (23, '~', b"\x1b[23~"),
+        "f12" => (24, '~', b"\x1b[24~"),
+        _ => return None,
+    })
 }
 
-fn kitty_associated_text_field(
-    keystroke: &gpui::Keystroke,
-    mode: TermMode,
-    event_type: KittyKeyEventType,
-) -> Option<String> {
-    if !mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
-        || !mode.contains(TermMode::REPORT_ASSOCIATED_TEXT)
-    {
-        return None;
-    }
-
-    // kitty 规范：associated text 不随 release 事件上报（COR-12）。
-    if event_type == KittyKeyEventType::Release {
-        return None;
-    }
-
-    let text = keystroke.key_char.as_deref()?;
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return None;
-    }
-
-    Some(
-        text.chars()
-            .map(|ch| (ch as u32).to_string())
-            .collect::<Vec<_>>()
-            .join(":"),
-    )
-}
-
-fn encode_kitty_functional_key(
+fn encode_functional_key(
     key: &str,
     modifier_code: u8,
-    report_events: bool,
-    event_type: KittyKeyEventType,
+    event_type: Option<KittyKeyEventType>,
 ) -> Option<Vec<u8>> {
-    let event_suffix = if report_events {
-        format!(":{}", kitty_event_type_code(event_type))
-    } else {
-        String::new()
+    let (param, suffix, _) = functional_key_spec(key)?;
+    let seq = match event_type {
+        Some(ev) => format!("\x1b[{param};{modifier_code}:{}{suffix}", ev as u8 + 1),
+        None => format!("\x1b[{param};{modifier_code}{suffix}"),
     };
-
-    let seq = match key {
-        "up" => format!("\x1b[1;{modifier_code}{event_suffix}A"),
-        "down" => format!("\x1b[1;{modifier_code}{event_suffix}B"),
-        "right" => format!("\x1b[1;{modifier_code}{event_suffix}C"),
-        "left" => format!("\x1b[1;{modifier_code}{event_suffix}D"),
-        "home" => format!("\x1b[1;{modifier_code}{event_suffix}H"),
-        "end" => format!("\x1b[1;{modifier_code}{event_suffix}F"),
-        "insert" => format!("\x1b[2;{modifier_code}{event_suffix}~"),
-        "delete" => format!("\x1b[3;{modifier_code}{event_suffix}~"),
-        "pageup" => format!("\x1b[5;{modifier_code}{event_suffix}~"),
-        "pagedown" => format!("\x1b[6;{modifier_code}{event_suffix}~"),
-        "f1" => format!("\x1b[1;{modifier_code}{event_suffix}P"),
-        "f2" => format!("\x1b[1;{modifier_code}{event_suffix}Q"),
-        "f3" => format!("\x1b[13;{modifier_code}{event_suffix}~"),
-        "f4" => format!("\x1b[1;{modifier_code}{event_suffix}S"),
-        "f5" => format!("\x1b[15;{modifier_code}{event_suffix}~"),
-        "f6" => format!("\x1b[17;{modifier_code}{event_suffix}~"),
-        "f7" => format!("\x1b[18;{modifier_code}{event_suffix}~"),
-        "f8" => format!("\x1b[19;{modifier_code}{event_suffix}~"),
-        "f9" => format!("\x1b[20;{modifier_code}{event_suffix}~"),
-        "f10" => format!("\x1b[21;{modifier_code}{event_suffix}~"),
-        "f11" => format!("\x1b[23;{modifier_code}{event_suffix}~"),
-        "f12" => format!("\x1b[24;{modifier_code}{event_suffix}~"),
-        _ => return None,
-    };
-
     Some(seq.into_bytes())
 }
 
-fn encode_modified_special_key(key: &str, modifier_code: u8) -> Option<Vec<u8>> {
-    let seq = match key {
-        "up" => format!("\x1b[1;{modifier_code}A"),
-        "down" => format!("\x1b[1;{modifier_code}B"),
-        "right" => format!("\x1b[1;{modifier_code}C"),
-        "left" => format!("\x1b[1;{modifier_code}D"),
-        "home" => format!("\x1b[1;{modifier_code}H"),
-        "end" => format!("\x1b[1;{modifier_code}F"),
-        "insert" => format!("\x1b[2;{modifier_code}~"),
-        "delete" => format!("\x1b[3;{modifier_code}~"),
-        "pageup" => format!("\x1b[5;{modifier_code}~"),
-        "pagedown" => format!("\x1b[6;{modifier_code}~"),
-        "f1" => format!("\x1b[1;{modifier_code}P"),
-        "f2" => format!("\x1b[1;{modifier_code}Q"),
-        // CSI 1;mR 与 DSR 光标位置应答（CSI row;colR）形态冲突，应用端无法区分
-        // "带修饰的 F3" 和 "光标在第 1 行第 m 列"。xterm 因此把带修饰的 F3 挪到
-        // CSI 13;m~，kitty 路径已用该编码，legacy 路径保持一致（COR-12）。
-        "f3" => format!("\x1b[13;{modifier_code}~"),
-        "f4" => format!("\x1b[1;{modifier_code}S"),
-        "f5" => format!("\x1b[15;{modifier_code}~"),
-        "f6" => format!("\x1b[17;{modifier_code}~"),
-        "f7" => format!("\x1b[18;{modifier_code}~"),
-        "f8" => format!("\x1b[19;{modifier_code}~"),
-        "f9" => format!("\x1b[20;{modifier_code}~"),
-        "f10" => format!("\x1b[21;{modifier_code}~"),
-        "f11" => format!("\x1b[23;{modifier_code}~"),
-        "f12" => format!("\x1b[24;{modifier_code}~"),
-        _ => return None,
-    };
-
-    Some(seq.into_bytes())
-}
-
-fn modifier_code(keystroke: &gpui::Keystroke) -> u8 {
-    let mut code = 0u8;
-    if keystroke.modifiers.shift {
-        code |= 1;
-    }
-    if keystroke.modifiers.alt {
-        code |= 1 << 1;
-    }
-    if keystroke.modifiers.control {
-        code |= 1 << 2;
-    }
-    code + 1
+fn modifier_code(m: gpui::Modifiers) -> u8 {
+    1 + u8::from(m.shift) + (u8::from(m.alt) << 1) + (u8::from(m.control) << 2)
 }
 
 /// Ctrl+键 → 控制字节。表外的键**不发送任何字节**。
@@ -443,16 +272,10 @@ fn modifier_code(keystroke: &gpui::Keystroke) -> u8 {
 /// 注意 `Ctrl+Space` → NUL 不在这里：它的 key 是 `"space"`（多字符），
 /// 在 `encode_special_keystroke` 里已经处理过了。
 fn ctrl_mapping(key: &str) -> Option<u8> {
-    let mut chars = key.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-
-    Some(match ch {
+    Some(match single_char(key)? {
         '@' => 0x00,
-        'a'..='z' => ch as u8 - 0x60,
-        'A'..='Z' => ch as u8 - 0x40,
+        'a'..='z' => key.as_bytes()[0] - 0x60,
+        'A'..='Z' => key.as_bytes()[0] - 0x40,
         '[' => 0x1b,
         '\\' => 0x1c,
         ']' => 0x1d,
@@ -464,174 +287,94 @@ fn ctrl_mapping(key: &str) -> Option<u8> {
 }
 
 fn encode_printable_keystroke(keystroke: &gpui::Keystroke) -> Option<Vec<u8>> {
-    let key = keystroke.key.as_str();
-    let ctrl = keystroke.modifiers.control;
-
-    // IME composition in progress (e.g. pinyin typing) should not leak intermediate ASCII
-    // keystrokes into PTY before key_char is committed.
     if keystroke.is_ime_in_progress() {
         return None;
     }
-
-    if ctrl {
-        let byte = ctrl_mapping(key)?;
-
-        // Ctrl+Alt+x 的 xterm 传统是 ESC 前缀 + ctrl 字节（如 \x1b\x18）。
-        // 少了前缀，Emacs 的 C-M-* 和 readline 的对应绑定会全部失效，
-        // 而且会被误当成纯 Ctrl 组合。
-        if keystroke.modifiers.alt {
-            return Some(vec![0x1b, byte]);
-        }
-        return Some(vec![byte]);
+    if keystroke.modifiers.control {
+        let byte = ctrl_mapping(&keystroke.key)?;
+        // Ctrl+Alt+x 的 xterm 传统是 ESC 前缀 + ctrl 字节（COR-7）。
+        return Some(if keystroke.modifiers.alt {
+            vec![0x1b, byte]
+        } else {
+            vec![byte]
+        });
     }
-
-    if let Some(key_char) = keystroke
-        .key_char
-        .as_ref()
-        .filter(|value| !value.is_empty())
-    {
-        return Some(key_char.as_bytes().to_vec());
+    if let Some(kc) = keystroke.key_char.as_deref().filter(|v| !v.is_empty()) {
+        return Some(kc.as_bytes().to_vec());
     }
-
-    if key.chars().count() == 1 {
-        return Some(key.as_bytes().to_vec());
-    }
-
-    None
+    (keystroke.key.chars().count() == 1).then(|| keystroke.key.as_bytes().to_vec())
 }
 
 pub(crate) fn should_defer_to_text_input(
     keystroke: &gpui::Keystroke,
     option_as_meta: bool,
 ) -> bool {
-    // On macOS, route printable text keys through NSTextInputClient callbacks
-    // (insertText / setMarkedText) to preserve IME and accessibility behavior.
-    if !cfg!(target_os = "macos") {
+    let m = keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    if !cfg!(target_os = "macos")
+        || m.control
+        || m.platform
+        || m.function
+        || (m.alt && option_as_meta)
+        || matches!(key, "enter" | "tab" | "backspace" | "escape")
+        || functional_key_spec(key).is_some()
+    {
         return false;
     }
 
-    let modifiers = keystroke.modifiers;
-    if modifiers.control || modifiers.platform || modifiers.function {
-        return false;
-    }
-    // When option_as_meta is true, Alt+key is handled by encode_keystroke as
-    // ESC+key.  When false, let macOS text input produce native characters
-    // (e.g. Option+D → ∂).
-    if modifiers.alt && option_as_meta {
-        return false;
-    }
-
-    if is_terminal_control_key_name(keystroke.key.as_str()) {
-        return false;
-    }
-
-    // 死键（Option+E/I/N/U/`）此刻 key_char 还是 None —— macOS 刚开始一段重音组合，
-    // 字符要等下一次按键才定。如果这里不 defer，就会掉进编码路径发出 ESC+key，
-    // 随后 IME 又提交组合结果，PTY 收到 "ESC e" **加** "é"：双重输入，而且那个 ESC
-    // 可能把编辑器切进 vi-mode。
-    //
-    // 只对"单个可打印字符"形态的键这么做：Alt+F1 之类必须继续走编码路径，
-    // 否则会被无声吞掉。
-    if modifiers.alt
+    // 死键（Option+E/I/N/U/`）此刻 key_char 为 None，只对单可打印键放行给 IME（COR-9）。
+    if m.alt
         && !option_as_meta
         && keystroke.key_char.is_none()
-        && is_single_printable_key(keystroke.key.as_str())
+        && single_char(key).is_some_and(|ch| !ch.is_control() && !ch.is_whitespace())
     {
         return true;
     }
 
     keystroke
         .key_char
-        .as_ref()
-        .is_some_and(|ch| !ch.is_empty() && !ch.chars().any(|c| c.is_control()))
-}
-
-fn is_single_printable_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) => !ch.is_control() && !ch.is_whitespace(),
-        _ => false,
-    }
-}
-
-fn is_terminal_control_key_name(key: &str) -> bool {
-    matches!(
-        key,
-        "enter"
-            | "tab"
-            | "backspace"
-            | "escape"
-            | "left"
-            | "right"
-            | "up"
-            | "down"
-            | "home"
-            | "end"
-            | "pageup"
-            | "pagedown"
-            | "delete"
-            | "insert"
-    )
+        .as_deref()
+        .is_some_and(|ch| !ch.is_empty() && !ch.chars().any(char::is_control))
 }
 
 pub(crate) fn is_paste_shortcut(keystroke: &gpui::Keystroke) -> bool {
-    let is_v = keystroke.key.eq_ignore_ascii_case("v");
-    let modifiers = keystroke.modifiers;
-    let mac_paste = modifiers.platform && !modifiers.control && is_v;
-    let ctrl_shift_paste = modifiers.control && modifiers.shift && is_v;
-    mac_paste || ctrl_shift_paste
+    let m = keystroke.modifiers;
+    keystroke.key.eq_ignore_ascii_case("v")
+        && ((m.platform && !m.control) || (m.control && m.shift))
+}
+
+pub(crate) fn is_copy_shortcut(keystroke: &gpui::Keystroke) -> bool {
+    cfg!(target_os = "macos")
+        && is_platform_shortcut(keystroke.modifiers)
+        && keystroke.key.eq_ignore_ascii_case("c")
 }
 
 pub(crate) fn is_select_all_shortcut(keystroke: &gpui::Keystroke) -> bool {
-    let is_a = keystroke.key.eq_ignore_ascii_case("a");
-    let modifiers = keystroke.modifiers;
     cfg!(target_os = "macos")
-        && modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && !modifiers.function
-        && is_a
+        && is_platform_shortcut(keystroke.modifiers)
+        && !keystroke.modifiers.shift
+        && keystroke.key.eq_ignore_ascii_case("a")
 }
 
 pub(crate) fn is_zoom_in_shortcut(keystroke: &gpui::Keystroke) -> bool {
-    if !is_platform_shortcut(keystroke.modifiers) {
-        return false;
-    }
-
-    if key_matches(&keystroke.key, &["=", "equal", "plus", "+"]) {
-        return true;
-    }
-
-    keystroke
-        .key_char
-        .as_ref()
-        .is_some_and(|ch| ch == "=" || ch == "+")
+    is_platform_key_or_char(keystroke, &["=", "equal", "plus", "+"], &["=", "+"])
 }
 
 pub(crate) fn is_zoom_out_shortcut(keystroke: &gpui::Keystroke) -> bool {
-    if !is_platform_shortcut(keystroke.modifiers) {
-        return false;
-    }
-
-    if key_matches(&keystroke.key, &["-", "minus", "_"]) {
-        return true;
-    }
-
-    keystroke
-        .key_char
-        .as_ref()
-        .is_some_and(|ch| ch == "-" || ch == "_")
+    is_platform_key_or_char(keystroke, &["-", "minus", "_"], &["-", "_"])
 }
 
-fn is_platform_shortcut(modifiers: gpui::Modifiers) -> bool {
-    modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.function
+fn is_platform_key_or_char(keystroke: &gpui::Keystroke, keys: &[&str], chars: &[&str]) -> bool {
+    is_platform_shortcut(keystroke.modifiers)
+        && (keys.iter().any(|c| keystroke.key.eq_ignore_ascii_case(c))
+            || keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|ch| chars.contains(&ch)))
 }
 
-fn key_matches(key: &str, accepted: &[&str]) -> bool {
-    accepted
-        .iter()
-        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+fn is_platform_shortcut(m: gpui::Modifiers) -> bool {
+    m.platform && !m.control && !m.alt && !m.function
 }
 
 #[cfg(test)]
@@ -687,6 +430,18 @@ mod tests {
         assert_eq!(encode_keystroke(&ctrl("?")), Some(vec![0x7f]));
     }
 
+    fn ks(key: &str, key_char: Option<&str>, modifiers: gpui::Modifiers) -> gpui::Keystroke {
+        gpui::Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        }
+    }
+
+    fn plain(key: &str) -> gpui::Keystroke {
+        ks(key, Some(key), gpui::Modifiers::none())
+    }
+
     #[test]
     fn ctrl_space_still_sends_nul() {
         let ks = gpui::Keystroke::parse("ctrl-space").expect("parse ctrl-space");
@@ -697,30 +452,19 @@ mod tests {
     /// 少了前缀，Emacs 的 C-M-* 与 readline 绑定全部失效。
     #[test]
     fn ctrl_alt_letter_gets_escape_prefix() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                control: true,
-                alt: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "x".to_string(),
-            key_char: None,
-        };
-        assert_eq!(encode_keystroke(&ks), Some(vec![0x1b, 0x18]));
+        let mut mods = gpui::Modifiers::control();
+        mods.alt = true;
+        assert_eq!(
+            encode_keystroke(&ks("x", None, mods)),
+            Some(vec![0x1b, 0x18])
+        );
     }
 
     /// 回归（COR-9）：--no-option-as-meta 下的死键（Option+E 等）此刻 key_char 为 None，
     /// 但 macOS 已经开始组合。此前会既发出 ESC+key 又提交组合结果 → 双重输入。
     #[test]
     fn dead_keys_defer_to_text_input_when_option_is_not_meta() {
-        let dead_key = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                alt: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "e".to_string(),
-            key_char: None,
-        };
+        let dead_key = ks("e", None, gpui::Modifiers::alt());
 
         assert!(should_defer_to_text_input(&dead_key, false));
         // option_as_meta 打开时 Alt 就是 Meta，仍然走编码路径。
@@ -730,15 +474,10 @@ mod tests {
     /// 上面那条不能顺手把 Alt+功能键吞掉。
     #[test]
     fn alt_function_keys_still_reach_the_encoder() {
-        let alt_f1 = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                alt: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "f1".to_string(),
-            key_char: None,
-        };
-        assert!(!should_defer_to_text_input(&alt_f1, false));
+        assert!(!should_defer_to_text_input(
+            &ks("f1", None, gpui::Modifiers::alt()),
+            false
+        ));
     }
 
     #[test]
@@ -761,29 +500,16 @@ mod tests {
 
     #[test]
     fn encodes_alt_ascii_key_instead_of_macos_option_glyph() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                alt: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "w".to_string(),
-            key_char: Some("∑".to_string()),
-        };
-        assert_eq!(encode_keystroke(&ks), Some(vec![0x1b, b'w']));
+        let k = ks("w", Some("∑"), gpui::Modifiers::alt());
+        assert_eq!(encode_keystroke(&k), Some(vec![0x1b, b'w']));
     }
 
     #[test]
     fn preserves_alt_shift_ascii_key_characters() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                alt: true,
-                shift: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "w".to_string(),
-            key_char: Some("W".to_string()),
-        };
-        assert_eq!(encode_keystroke(&ks), Some(vec![0x1b, b'W']));
+        let mut mods = gpui::Modifiers::alt();
+        mods.shift = true;
+        let k = ks("w", Some("W"), mods);
+        assert_eq!(encode_keystroke(&k), Some(vec![0x1b, b'W']));
     }
 
     #[test]
@@ -810,14 +536,9 @@ mod tests {
 
     #[test]
     fn kitty_reports_all_plain_printable_keys_as_csi_u() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers::none(),
-            key: "x".to_string(),
-            key_char: Some("x".to_string()),
-        };
         assert_eq!(
             encode_keystroke_with_mode(
-                &ks,
+                &plain("x"),
                 TermMode::REPORT_ALL_KEYS_AS_ESC,
                 KittyKeyEventType::Press
             ),
@@ -827,14 +548,9 @@ mod tests {
 
     #[test]
     fn kitty_reports_repeat_event_type_when_requested() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers::none(),
-            key: "x".to_string(),
-            key_char: Some("x".to_string()),
-        };
         assert_eq!(
             encode_keystroke_with_mode(
-                &ks,
+                &plain("x"),
                 TermMode::REPORT_ALL_KEYS_AS_ESC | TermMode::REPORT_EVENT_TYPES,
                 KittyKeyEventType::Repeat
             ),
@@ -844,14 +560,9 @@ mod tests {
 
     #[test]
     fn kitty_reports_release_event_type_when_requested() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers::none(),
-            key: "x".to_string(),
-            key_char: Some("x".to_string()),
-        };
         assert_eq!(
             encode_keystroke_with_mode(
-                &ks,
+                &plain("x"),
                 TermMode::REPORT_ALL_KEYS_AS_ESC | TermMode::REPORT_EVENT_TYPES,
                 KittyKeyEventType::Release
             ),
@@ -863,14 +574,9 @@ mod tests {
     /// release 也要以 CSI-u 上报，否则应用端无法配对 press/release。
     #[test]
     fn kitty_reports_printable_release_without_report_all() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers::none(),
-            key: "a".to_string(),
-            key_char: Some("a".to_string()),
-        };
         assert_eq!(
             encode_keystroke_with_mode(
-                &ks,
+                &plain("a"),
                 TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_EVENT_TYPES,
                 KittyKeyEventType::Release
             ),
@@ -881,20 +587,16 @@ mod tests {
     /// 回归（COR-12）：release 事件不携带 associated text（kitty 规范仅 press/repeat 带）。
     #[test]
     fn kitty_release_omits_associated_text() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers::none(),
-            key: "a".to_string(),
-            key_char: Some("a".to_string()),
-        };
+        let k = plain("a");
         let mode = TermMode::REPORT_ALL_KEYS_AS_ESC
             | TermMode::REPORT_EVENT_TYPES
             | TermMode::REPORT_ASSOCIATED_TEXT;
         assert_eq!(
-            encode_keystroke_with_mode(&ks, mode, KittyKeyEventType::Press),
+            encode_keystroke_with_mode(&k, mode, KittyKeyEventType::Press),
             Some(b"\x1b[97;1:1;97u".to_vec())
         );
         assert_eq!(
-            encode_keystroke_with_mode(&ks, mode, KittyKeyEventType::Release),
+            encode_keystroke_with_mode(&k, mode, KittyKeyEventType::Release),
             Some(b"\x1b[97;1:3u".to_vec())
         );
     }
@@ -903,33 +605,19 @@ mod tests {
     /// 位置应答（CSI row;colR）形态冲突。改用 xterm 的 CSI 13;m~。
     #[test]
     fn legacy_modified_f3_avoids_dsr_collision() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                shift: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "f3".to_string(),
-            key_char: None,
-        };
+        let k = ks("f3", None, gpui::Modifiers::shift());
         assert_eq!(
-            encode_keystroke_with_mode(&ks, TermMode::empty(), KittyKeyEventType::Press),
+            encode_keystroke_with_mode(&k, TermMode::empty(), KittyKeyEventType::Press),
             Some(b"\x1b[13;2~".to_vec())
         );
     }
 
     #[test]
     fn kitty_associated_text_embeds_key_char_codepoints() {
-        let ks = gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                shift: true,
-                ..gpui::Modifiers::none()
-            },
-            key: "a".to_string(),
-            key_char: Some("A".to_string()),
-        };
+        let k = ks("a", Some("A"), gpui::Modifiers::shift());
         assert_eq!(
             encode_keystroke_with_mode(
-                &ks,
+                &k,
                 TermMode::REPORT_ALL_KEYS_AS_ESC
                     | TermMode::REPORT_ALTERNATE_KEYS
                     | TermMode::REPORT_ASSOCIATED_TEXT,

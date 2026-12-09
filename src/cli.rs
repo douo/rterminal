@@ -71,11 +71,8 @@ pub(crate) struct CliOptions {
 }
 
 #[cfg(test)]
-pub(crate) fn parse_cli_options_from<I>(args: I) -> CliOptions
-where
-    I: IntoIterator<Item = String>,
-{
-    CliOptions::parse_from(std::iter::once("agent_terminal".to_string()).chain(args))
+pub(crate) fn parse_cli_options_from(args: &[&str]) -> CliOptions {
+    CliOptions::parse_from(std::iter::once("agent_terminal").chain(args.iter().copied()))
 }
 
 pub(crate) fn parse_cli_options() -> CliOptions {
@@ -88,35 +85,32 @@ mod tests {
 
     #[test]
     fn ambiguous_width_defaults_to_single() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
-        assert_eq!(cli.ambiguous_width, AmbiguousWidth::Single);
+        assert_eq!(
+            parse_cli_options_from(&[]).ambiguous_width,
+            AmbiguousWidth::Single
+        );
     }
 
     #[test]
     fn ambiguous_width_accepts_double() {
-        let cli =
-            parse_cli_options_from(vec!["--ambiguous-width".to_string(), "double".to_string()]);
+        let cli = parse_cli_options_from(&["--ambiguous-width", "double"]);
         assert_eq!(cli.ambiguous_width, AmbiguousWidth::Double);
     }
 
     #[test]
     fn theme_defaults_to_default() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
-        assert_eq!(cli.theme, Theme::Default);
+        assert_eq!(parse_cli_options_from(&[]).theme, Theme::Default);
     }
 
     #[test]
     fn theme_accepts_eye_care() {
-        let cli = parse_cli_options_from(vec!["--theme".to_string(), "eye-care".to_string()]);
+        let cli = parse_cli_options_from(&["--theme", "eye-care"]);
         assert_eq!(cli.theme, Theme::EyeCare);
     }
 
     #[test]
     fn input_log_file_argument_parses() {
-        let cli = parse_cli_options_from(vec![
-            "--input-log-file".to_string(),
-            "/tmp/agent-input.jsonl".to_string(),
-        ]);
+        let cli = parse_cli_options_from(&["--input-log-file", "/tmp/agent-input.jsonl"]);
         assert_eq!(
             cli.input_log_file.as_deref(),
             Some(std::path::Path::new("/tmp/agent-input.jsonl"))
@@ -126,7 +120,7 @@ mod tests {
     /// 这个接口能往用户 shell 注入任意命令，默认必须是关的。
     #[test]
     fn debug_http_is_disabled_by_default() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
+        let cli = parse_cli_options_from(&[]);
         assert!(!cli.debug_http);
         assert!(cli.debug_http_token.is_none());
         assert!(!cli.debug_http_allow_remote);
@@ -134,11 +128,11 @@ mod tests {
 
     #[test]
     fn debug_http_flags_parse() {
-        let cli = parse_cli_options_from(vec![
-            "--debug-http".to_string(),
-            "--debug-http-token".to_string(),
-            "s3cret".to_string(),
-            "--debug-http-allow-remote".to_string(),
+        let cli = parse_cli_options_from(&[
+            "--debug-http",
+            "--debug-http-token",
+            "s3cret",
+            "--debug-http-allow-remote",
         ]);
         assert!(cli.debug_http);
         assert_eq!(cli.debug_http_token.as_deref(), Some("s3cret"));
@@ -147,69 +141,56 @@ mod tests {
 
     #[test]
     fn cursor_slide_enabled_by_default() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
-        assert!(!cli.no_cursor_slide);
+        assert!(!parse_cli_options_from(&[]).no_cursor_slide);
     }
 
     #[test]
     fn cursor_slide_can_be_disabled() {
-        let cli = parse_cli_options_from(vec!["--no-cursor-slide".to_string()]);
-        assert!(cli.no_cursor_slide);
+        assert!(parse_cli_options_from(&["--no-cursor-slide"]).no_cursor_slide);
     }
 
     #[test]
     fn force_vertical_cursor_defaults_to_disabled() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
-        assert!(!cli.force_vertical_cursor);
+        assert!(!parse_cli_options_from(&[]).force_vertical_cursor);
     }
 
     #[test]
     fn force_vertical_cursor_flag_parses() {
-        let cli = parse_cli_options_from(vec!["--force-vertical-cursor".to_string()]);
-        assert!(cli.force_vertical_cursor);
+        assert!(parse_cli_options_from(&["--force-vertical-cursor"]).force_vertical_cursor);
     }
 
     #[test]
     fn cursor_trail_defaults_to_disabled() {
-        let cli = parse_cli_options_from(Vec::<String>::new());
-        assert!(!cli.cursor_trail);
+        assert!(!parse_cli_options_from(&[]).cursor_trail);
     }
 
     #[test]
     fn cursor_trail_flag_parses() {
-        let cli = parse_cli_options_from(vec!["--cursor-trail".to_string()]);
-        assert!(cli.cursor_trail);
+        assert!(parse_cli_options_from(&["--cursor-trail"]).cursor_trail);
     }
 
     #[test]
     fn font_fallback_accepts_repeated_and_comma_separated_values() {
-        let cli = parse_cli_options_from(vec![
-            "--font-fallback".to_string(),
-            "Symbols Nerd Font Mono,Apple Symbols".to_string(),
-            "--font-fallback".to_string(),
-            "Noto Sans Symbols".to_string(),
+        let cli = parse_cli_options_from(&[
+            "--font-fallback",
+            "Symbols Nerd Font Mono,Apple Symbols",
+            "--font-fallback",
+            "Noto Sans Symbols",
         ]);
         assert_eq!(
             cli.font_fallbacks,
             vec![
-                "Symbols Nerd Font Mono".to_string(),
-                "Apple Symbols".to_string(),
-                "Noto Sans Symbols".to_string()
+                "Symbols Nerd Font Mono",
+                "Apple Symbols",
+                "Noto Sans Symbols",
             ]
         );
     }
 
     #[test]
     fn double_width_char_accepts_repeated_and_comma_separated_values() {
-        let cli = parse_cli_options_from(vec![
-            "--double-width-char".to_string(),
-            "↑,↓".to_string(),
-            "--double-width-char".to_string(),
-            "↕".to_string(),
-        ]);
-        assert_eq!(
-            cli.double_width_chars,
-            vec!["↑".to_string(), "↓".to_string(), "↕".to_string()]
-        );
+        let cli =
+            parse_cli_options_from(&["--double-width-char", "↑,↓", "--double-width-char", "↕"]);
+        assert_eq!(cli.double_width_chars, vec!["↑", "↓", "↕"]);
     }
 }

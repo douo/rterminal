@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, DragMoveEvent, EntityInputHandler, InputHandler,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PromptLevel, ScrollDelta, ScrollWheelEvent, UTF16Selection, Window, point, px, size,
+    App, Bounds, ClipboardItem, Context, DragMoveEvent, InputHandler, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PromptLevel, ScrollDelta,
+    ScrollWheelEvent, UTF16Selection, Window, point, px, size,
 };
 use serde_json::json;
 
@@ -14,8 +14,8 @@ use crate::AgentTerminal;
 use crate::convenience::automation::AutomationAction;
 use crate::convenience::input_method;
 use crate::grid_cells::{
-    cell_advance_cols, extract_selection_text, logical_col_for_visual_col, normalize_selection_col,
-    row_text_without_wide_spacers, visual_extra_cols_before,
+    SelectionPoint, extract_selection_text, logical_col_for_visual_col_row,
+    normalize_selection_col, row_text_without_wide_spacers, visual_extra_cols_before_row,
 };
 use crate::keyboard::{
     KittyKeyEventType, encode_keystroke_with_mode, is_paste_shortcut, is_select_all_shortcut,
@@ -23,10 +23,8 @@ use crate::keyboard::{
 };
 use crate::macos_ax::NativeAxInputState;
 use crate::render::{
-    CUSTOM_TITLE_BAR_HEIGHT, STATUS_BAR_HEIGHT, TEXT_PADDING_X, measure_cell_width,
-    terminal_content_padding_y,
+    STATUS_BAR_HEIGHT, TEXT_PADDING_X, measure_text_width, terminal_content_padding_y,
 };
-use crate::terminal::SelectionPoint;
 use crate::text_utils::{summarize_text_for_trace, utf16_substring, utf16_to_byte_index};
 
 const FONT_SIZE_STEP: f32 = 1.0;
@@ -58,14 +56,7 @@ impl FocusActivationMouseGuard {
             self.button = Some(button);
             return true;
         }
-
-        // 收到一次非 first_mouse 的按下，说明上一轮激活点击已经结束了——不管它的
-        // mouse-up 有没有回到本表面。不清这一下的话，guard 会滞留并吞掉**下一次**
-        // 正常点击的 release：
-        //   激活点击按在终端区 → 拖到标题栏/窗外松开 → 本表面收不到 mouse-up
-        //   → button 一直是 Some(Left) → 下次点击的 release 被提前 return 掉
-        //   → shift 选区无法结束且 selection_mode_active 残留（之后任意无 shift
-        //     拖动会"复活"选区），mouse-mode 应用则收到 press 没有 release，按钮卡死。
+        // 非 first_mouse 按下说明上一次激活点击已结束（即使其 release 落在窗外），清理避免误吞下次 release（COR-8）。
         self.clear();
         false
     }
@@ -74,17 +65,16 @@ impl FocusActivationMouseGuard {
         self.button = None;
     }
 
-    fn should_suppress_mouse_move(&self, pressed_button: Option<MouseButton>) -> bool {
-        self.button.is_some() && pressed_button == self.button
+    fn should_suppress_mouse_move(&self, pressed: Option<MouseButton>) -> bool {
+        self.button.is_some() && pressed == self.button
     }
 
     fn should_suppress_mouse_up(&mut self, button: MouseButton) -> bool {
-        if self.button == Some(button) {
+        let matched = self.button == Some(button);
+        if matched {
             self.button = None;
-            true
-        } else {
-            false
         }
+        matched
     }
 }
 
@@ -102,46 +92,17 @@ impl ExternalFileDragState {
         self.active = false;
     }
 
-    fn should_suppress_mouse_move(&mut self, pressed_button: Option<MouseButton>) -> bool {
+    fn should_suppress_mouse_move(&mut self, pressed: Option<MouseButton>) -> bool {
         if !self.active {
             return false;
         }
-
-        if pressed_button == Some(MouseButton::Left) {
-            true
-        } else {
-            self.active = false;
-            false
-        }
+        self.active = pressed == Some(MouseButton::Left);
+        self.active
     }
 
     fn should_suppress_mouse_up(&self, button: MouseButton) -> bool {
         self.active && button == MouseButton::Left
     }
-}
-
-macro_rules! define_mouse_forwarders {
-    ($(($down:ident, $up:ident)),+ $(,)?) => {
-        $(
-            pub(crate) fn $down(
-                &mut self,
-                event: &MouseDownEvent,
-                window: &mut Window,
-                cx: &mut Context<Self>,
-            ) {
-                self.on_mouse_down(event, window, cx);
-            }
-
-            pub(crate) fn $up(
-                &mut self,
-                event: &MouseUpEvent,
-                window: &mut Window,
-                cx: &mut Context<Self>,
-            ) {
-                self.on_mouse_up(event, window, cx);
-            }
-        )+
-    };
 }
 
 impl AgentTerminalInputHandler {
@@ -159,34 +120,63 @@ impl AgentTerminalInputHandler {
 impl InputHandler for AgentTerminalInputHandler {
     fn selected_text_range(
         &mut self,
-        ignore_disabled_input: bool,
-        window: &mut Window,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
         cx: &mut App,
     ) -> Option<UTF16Selection> {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.selected_text_range(ignore_disabled_input, window, cx)
+        self.terminal.update(cx, |terminal, _| {
+            // 这里描述本地组合串，不是 shell 输入行。tmux 的备用屏幕也需要有效
+            // 插入点；返回 None 会被 AppKit 转为 NSNotFound，影响听写启动。
+            let selection = ime_selection_for_marked_text(terminal.ime_marked_text.as_deref());
+            terminal.log_input_event_with(
+                "ime_selected_text_range",
+                || json!({ "caret_utf16": selection.range.end }),
+            );
+            Some(selection)
         })
     }
 
     fn marked_text_range(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut App,
     ) -> Option<std::ops::Range<usize>> {
         self.terminal
-            .update(cx, |terminal, cx| terminal.marked_text_range(window, cx))
+            .read(cx)
+            .ime_marked_text
+            .as_ref()
+            .map(|text| 0..text.encode_utf16().count())
     }
 
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
         adjusted_range: &mut Option<Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut App,
     ) -> Option<String> {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.text_for_range(range_utf16, adjusted_range, window, cx)
-        })
+        let terminal = self.terminal.read(cx);
+        let Some(marked_text) = terminal.ime_marked_text.as_ref() else {
+            *adjusted_range = None;
+            return None;
+        };
+        let len = marked_text.encode_utf16().count();
+        if len == 0 {
+            *adjusted_range = Some(0..0);
+            return Some(String::new());
+        }
+
+        let start = range_utf16.start.min(len);
+        let end = range_utf16.end.min(len);
+        if start >= end {
+            // 空 range 查询返回空串（COR-15）：此前返回整个 marked text 并把
+            // range 改写成 0..len，IME 拿到与询问语义不符的答案。
+            *adjusted_range = Some(start..start);
+            return Some(String::new());
+        }
+
+        *adjusted_range = Some(start..end);
+        Some(utf16_substring(marked_text, start..end).unwrap_or_default())
     }
 
     fn replace_text_in_range(
@@ -197,7 +187,52 @@ impl InputHandler for AgentTerminalInputHandler {
         cx: &mut App,
     ) {
         self.terminal.update(cx, |terminal, cx| {
-            terminal.replace_text_in_range(replacement_range, text, window, cx)
+            terminal.ensure_snapshot_fresh();
+            // 这里**必须**丢弃而不是提交：输入法正在提交最终文本，它就在下面的 `text`
+            // 参数里，再提交一次 marked text 会变成双重插入。
+            // 记住"是否存在组合"：组合提交时 AppKit 传来的 replacement_range 指向的是
+            // **marked 区间**（相对组合串），拿它去改已提交的输入行会毁掉行首内容。
+            let had_marked_text = terminal.ime_marked_text.take().is_some();
+            terminal.trace_input_with(|| {
+                format!(
+                    "ime replace_text_in_range len={} text={}",
+                    text.len(),
+                    summarize_text_for_trace(text)
+                )
+            });
+            terminal.log_input_event_with("ime_replace_text_in_range", || {
+                json!({
+                    "replacement_range": format!("{:?}", replacement_range),
+                    "text": terminal.input_log_text_value(text),
+                    "before_line": terminal.input_log_text_value(terminal.input_mirror.line()),
+                    "before_cursor_utf16": terminal.input_mirror.cursor_utf16(),
+                })
+            });
+
+            // 带 range 的替换（听写、自动纠错、日文再变换改**已提交**文本）走影子模型
+            // 重写（COR-13）：改模型里的对应区间，然后整行 Ctrl-U 重写并退回光标。
+            if let Some(range) = replacement_range
+                && !had_marked_text
+                && !terminal.snapshot.alt_screen
+                && range.start < range.end
+                && range.end <= terminal.input_mirror.len_utf16()
+            {
+                terminal
+                    .input_mirror
+                    .replace_range_utf16(range.start, range.end, text);
+                terminal.rewrite_terminal_input_line();
+            } else {
+                terminal.input_mirror.insert_at_cursor(text);
+                terminal.write_text_input(text);
+            }
+            terminal.log_input_event_with("ime_replace_text_in_range_applied", || {
+                json!({
+                    "after_line": terminal.input_log_text_value(terminal.input_mirror.line()),
+                    "after_cursor_utf16": terminal.input_mirror.cursor_utf16(),
+                })
+            });
+            window.invalidate_character_coordinates();
+            cx.notify();
         });
     }
 
@@ -210,19 +245,31 @@ impl InputHandler for AgentTerminalInputHandler {
         cx: &mut App,
     ) {
         self.terminal.update(cx, |terminal, cx| {
-            terminal.replace_and_mark_text_in_range(
-                range_utf16,
-                new_text,
-                new_selected_range,
-                window,
-                cx,
-            )
+            terminal
+                .trace_input_with(|| format!("ime replace_and_mark_text len={}", new_text.len()));
+            terminal.log_input_event_with("ime_replace_and_mark_text", || {
+                json!({
+                    "text": terminal.input_log_text_value(new_text),
+                    "replacement_range": format!("{:?}", range_utf16),
+                    "selected_range": format!("{:?}", new_selected_range),
+                })
+            });
+            terminal.ime_marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+            window.invalidate_character_coordinates();
+            cx.notify();
         });
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
-        self.terminal
-            .update(cx, |terminal, cx| terminal.unmark_text(window, cx));
+        self.terminal.update(cx, |terminal, cx| {
+            // NSTextInputClient 规定 unmarkText 要"把 marked text 作为正常文本插入"，
+            // 不是丢弃。某些输入法（以及切换输入源、系统强制结束组合）走的正是这条路收尾。
+            let committed = terminal.commit_ime_marked_text();
+            terminal.log_input_event_with("ime_unmark_text", || json!({ "committed": committed }));
+            terminal.trace_input_with(|| format!("ime unmark_text committed={committed}"));
+            window.invalidate_character_coordinates();
+            cx.notify();
+        });
     }
 
     fn bounds_for_range(
@@ -231,20 +278,39 @@ impl InputHandler for AgentTerminalInputHandler {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.bounds_for_range(range_utf16, self.element_bounds, window, cx)
+        let element_bounds = self.element_bounds;
+        self.terminal.update(cx, |terminal, _| {
+            terminal.ensure_snapshot_fresh();
+            let mut bounds = terminal.ime_cursor_bounds(element_bounds);
+            if let Some(marked_text) = terminal.ime_marked_text.as_ref() {
+                // 候选窗横向偏移按**真实字形宽度**计（COR-5）：渲染用 shape_line 画
+                // 组合串，这里必须用同一把尺子量 range 起点之前的前缀。
+                let prefix = utf16_substring(
+                    marked_text,
+                    0..range_utf16.start.min(marked_text.encode_utf16().count()),
+                )
+                .unwrap_or_default();
+                if !prefix.is_empty() {
+                    bounds.origin.x += measure_text_width(
+                        window,
+                        &terminal.font_family,
+                        terminal.font_fallbacks.as_ref(),
+                        terminal.font_size,
+                        &prefix,
+                    );
+                }
+            }
+            Some(bounds)
         })
     }
 
     fn character_index_for_point(
         &mut self,
-        point: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
     ) -> Option<usize> {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.character_index_for_point(point, window, cx)
-        })
+        None
     }
 
     fn apple_press_and_hold_enabled(&mut self) -> bool {
@@ -272,21 +338,22 @@ impl AgentTerminal {
             return false;
         };
 
-        self.trace_input(format!(
-            "ime commit marked text len={} value={}",
-            text.len(),
-            summarize_text_for_trace(&text)
-        ));
-        self.log_input_event(
-            "ime_commit_marked_text",
+        self.trace_input_with(|| {
+            format!(
+                "ime commit marked text len={} value={}",
+                text.len(),
+                summarize_text_for_trace(&text)
+            )
+        });
+        self.log_input_event_with("ime_commit_marked_text", || {
             json!({
                 "text": self.input_log_text_value(&text),
                 "before_line": self.input_log_text_value(self.input_mirror.line()),
                 "before_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
+            })
+        });
 
-        self.insert_input_text_at_cursor(&text);
+        self.input_mirror.insert_at_cursor(&text);
         self.write_text_input(&text);
         true
     }
@@ -313,18 +380,7 @@ impl AgentTerminal {
         if text.is_empty() {
             return;
         }
-        self.trace_input(format!(
-            "text-input len={} value={}",
-            text.len(),
-            summarize_text_for_trace(text)
-        ));
-        self.log_input_event(
-            "write_text_input",
-            json!({
-                "text": self.input_log_text_value(text),
-                "len": text.len(),
-            }),
-        );
+        self.log_text_input(text);
         self.write_bytes(text.as_bytes());
     }
 
@@ -332,21 +388,56 @@ impl AgentTerminal {
         if text.is_empty() {
             return;
         }
-        // Convert line endings to \r before writing to PTY. Terminal input uses
-        // \r for Enter; without this, \n bytes pass through raw-mode PTYs
-        // unchanged, breaking multi-line paste in programs like tmux and vi.
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        // 剥掉 ESC：粘贴内容不该能注入转义序列。bracketed 模式下它能逃出
-        // bracketed paste 区间，非 bracketed 模式下它同样能让 shell 误解析——
-        // 原来只有 bracketed 分支剥，非 bracketed 分支是裸写的。
-        let sanitized = text.replace('\x1b', "");
-        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
-            self.write_bytes(b"\x1b[200~");
-            self.write_text_input(&sanitized);
-            self.write_bytes(b"\x1b[201~");
-        } else {
-            self.write_text_input(&sanitized);
+        // 单遍完成换行统一为 \r 并剥除 ESC（避免注入转义序列或逃出 bracketed paste）；
+        // 0x1b / \r / \n 均 < 0x80，不会出现在多字节 UTF-8 续字节中，直接按字节过滤。
+        let bytes = text.as_bytes();
+        let mut sanitized = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                0x1b => i += 1,
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                    sanitized.push(b'\r');
+                    i += 2;
+                }
+                b'\n' => {
+                    sanitized.push(b'\r');
+                    i += 1;
+                }
+                b => {
+                    sanitized.push(b);
+                    i += 1;
+                }
+            }
         }
+        if sanitized.is_empty() {
+            return;
+        }
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            let text_str = std::str::from_utf8(&sanitized).unwrap_or("");
+            self.log_text_input(text_str);
+            let mut framed = Vec::with_capacity(sanitized.len() + 12);
+            framed.extend_from_slice(b"\x1b[200~");
+            framed.extend_from_slice(&sanitized);
+            framed.extend_from_slice(b"\x1b[201~");
+            self.write_bytes(&framed);
+        } else {
+            self.write_text_input(std::str::from_utf8(&sanitized).unwrap_or(""));
+        }
+    }
+
+    fn log_text_input(&self, text: &str) {
+        self.trace_input_with(|| {
+            format!(
+                "text-input len={} value={}",
+                text.len(),
+                summarize_text_for_trace(text)
+            )
+        });
+        self.log_input_event_with(
+            "write_text_input",
+            || json!({ "text": self.input_log_text_value(text), "len": text.len() }),
+        );
     }
 
     pub(crate) fn write_dropped_paths_input(&mut self, paths: &gpui::ExternalPaths) {
@@ -356,90 +447,72 @@ impl AgentTerminal {
         }
 
         self.mark_local_key_activity();
-        self.insert_input_text_at_cursor(&text);
+        self.input_mirror.insert_at_cursor(&text);
         self.write_text_input(&text);
-        self.trace_input(format!(
-            "file-drop paths={} text={}",
-            paths.paths().len(),
-            summarize_text_for_trace(&text)
-        ));
-        self.log_input_event(
-            "file_drop",
+        self.trace_input_with(|| {
+            format!(
+                "file-drop paths={} text={}",
+                paths.paths().len(),
+                summarize_text_for_trace(&text)
+            )
+        });
+        self.log_input_event_with("file_drop", || {
             json!({
                 "path_count": paths.paths().len(),
                 "text": self.input_log_text_value(&text),
                 "input_line": self.input_log_text_value(self.input_mirror.line()),
                 "input_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
-    }
-
-    pub(crate) fn input_line_len_utf16(&self) -> usize {
-        self.input_mirror.len_utf16()
-    }
-
-    pub(crate) fn insert_input_text_at_cursor(&mut self, text: &str) {
-        self.input_mirror.insert_at_cursor(text);
-    }
-
-    pub(crate) fn apply_terminal_bytes_to_input_line(&mut self, bytes: &[u8]) {
-        self.input_mirror.apply_terminal_bytes(bytes);
+            })
+        });
     }
 
     pub(crate) fn rewrite_terminal_input_line(&mut self) {
-        self.write_bytes(&[0x15]); // Ctrl-U clears shell input line.
-        if !self.input_mirror.line().is_empty() {
-            let line = self.input_mirror.line().to_string();
-            self.write_bytes(line.as_bytes());
-        }
-
-        let tail =
-            tail_chars_after_cursor(self.input_mirror.line(), self.input_mirror.cursor_utf16());
+        let line = self.input_mirror.line();
+        let tail = tail_chars_after_cursor(line, self.input_mirror.cursor_utf16());
+        let mut payload = Vec::with_capacity(1 + line.len() + tail * 3);
+        payload.push(0x15); // Ctrl-U clears shell input line.
+        payload.extend_from_slice(line.as_bytes());
         for _ in 0..tail {
-            self.write_bytes(b"\x1b[D");
+            payload.extend_from_slice(b"\x1b[D");
         }
+        self.write_bytes(&payload);
     }
 
-    pub(crate) fn ime_cursor_bounds(
+    fn content_origin_for_bounds(
         &self,
-        element_bounds: Bounds<Pixels>,
-        window: &mut Window,
-    ) -> Bounds<Pixels> {
-        let cell_width = measure_cell_width(
-            window,
-            &self.font_family,
-            self.font_fallbacks.as_ref(),
-            self.font_size,
-        );
-        let line_height = self.line_height();
-        let dynamic_padding_y = terminal_content_padding_y(
-            element_bounds.size.height,
+        bounds: Bounds<Pixels>,
+        line_height: Pixels,
+    ) -> gpui::Point<Pixels> {
+        let padding_y = terminal_content_padding_y(
+            bounds.size.height,
             line_height,
             self.grid_size.rows as usize,
         );
+        point(
+            bounds.origin.x + TEXT_PADDING_X,
+            bounds.origin.y + padding_y,
+        )
+    }
+
+    pub(crate) fn ime_cursor_bounds(&self, element_bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let cell_width = self.cell_width.max(px(1.0));
+        let line_height = self.line_height();
+        let origin = self.content_origin_for_bounds(element_bounds, line_height);
         // 与渲染同源的视觉偏移：强制双宽字符会把光标右移若干视觉列。
         let extra_cols = self
             .snapshot
             .cells
             .get(self.snapshot.cursor_row)
-            .map(|row| visual_extra_cols_before(row, self.snapshot.cursor_col))
+            .map(|row| visual_extra_cols_before_row(row, self.snapshot.cursor_col))
             .unwrap_or(0.0);
-        let cursor_origin = point(
-            element_bounds.origin.x
-                + TEXT_PADDING_X
-                + (self.snapshot.cursor_col as f32 + extra_cols) * cell_width,
-            element_bounds.origin.y
-                + dynamic_padding_y
-                + self.snapshot.cursor_row as f32 * line_height,
-        );
-        Bounds::new(cursor_origin, size(cell_width.max(px(2.0)), line_height))
+        Bounds::new(
+            point(
+                origin.x + (self.snapshot.cursor_col as f32 + extra_cols) * cell_width,
+                origin.y + self.snapshot.cursor_row as f32 * line_height,
+            ),
+            size(cell_width.max(px(2.0)), line_height),
+        )
     }
-
-    define_mouse_forwarders!(
-        (on_mouse_down_left, on_mouse_up_left),
-        (on_mouse_down_middle, on_mouse_up_middle),
-        (on_mouse_down_right, on_mouse_up_right),
-    );
 
     pub(crate) fn on_mouse_move(
         &mut self,
@@ -450,13 +523,9 @@ impl AgentTerminal {
         if self
             .external_file_drag
             .should_suppress_mouse_move(event.pressed_button)
-        {
-            cx.stop_propagation();
-            return;
-        }
-        if self
-            .focus_activation_mouse
-            .should_suppress_mouse_move(event.pressed_button)
+            || self
+                .focus_activation_mouse
+                .should_suppress_mouse_move(event.pressed_button)
         {
             cx.stop_propagation();
             return;
@@ -467,12 +536,15 @@ impl AgentTerminal {
                 return;
             }
 
+            self.ensure_snapshot_fresh();
             let (row, col) = self.mouse_grid_point(event.position, window);
             if self.update_selection_focus(row, col) {
-                self.trace_input(format!(
-                    "selection move button={:?} row={} col={}",
-                    event.pressed_button, row, col
-                ));
+                self.trace_input_with(|| {
+                    format!(
+                        "selection move button={:?} row={} col={}",
+                        event.pressed_button, row, col
+                    )
+                });
                 cx.notify();
             }
             cx.stop_propagation();
@@ -493,6 +565,7 @@ impl AgentTerminal {
             return;
         }
 
+        self.ensure_snapshot_fresh();
         let (row, col) = self.mouse_grid_point(event.position, window);
         if self.last_mouse_report == Some((row, col, button_code)) {
             return;
@@ -502,8 +575,7 @@ impl AgentTerminal {
         {
             self.write_bytes(&bytes);
             self.last_mouse_report = Some((row, col, button_code));
-            cx.stop_propagation();
-            cx.notify();
+            self.stop_and_maybe_notify(cx);
         }
     }
 
@@ -514,28 +586,29 @@ impl AgentTerminal {
         cx: &mut Context<Self>,
     ) {
         let mode = *self.term.mode();
-        let (x_steps, y_steps) = self.scroll_steps(event, window);
-        if x_steps == 0 && y_steps == 0 {
+        let (x_steps, y_steps) = self.scroll_steps(event);
+        if (x_steps == 0 && y_steps == 0) || event.modifiers.shift {
             return;
         }
 
-        let mut handled = false;
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+        let handled = if mode.intersects(TermMode::MOUSE_MODE) {
+            self.ensure_snapshot_fresh();
             let (row, col) = self.mouse_grid_point(event.position, window);
-            handled |= self.repeat_wheel_report(row, col, x_steps, y_steps, event.modifiers, mode);
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-            && !event.modifiers.shift
-        {
+            self.repeat_wheel_report(row, col, x_steps, y_steps, event.modifiers, mode)
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let bytes = encode_alt_scroll_bytes(x_steps, y_steps);
             if !bytes.is_empty() {
                 self.write_bytes(&bytes);
-                handled = true;
+                true
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
 
         if handled {
-            cx.stop_propagation();
-            cx.notify();
+            self.stop_and_maybe_notify(cx);
         }
     }
 
@@ -545,12 +618,10 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 与粘贴同理：组合中拖入文件，先把 marked text 收尾再插入路径。
         self.commit_marked_text_before_external_input(window, cx);
         self.write_dropped_paths_input(paths);
         self.external_file_drag.finish();
-        cx.stop_propagation();
-        cx.notify();
+        Self::stop_and_notify(cx);
     }
 
     pub(crate) fn on_external_paths_drag_move(
@@ -566,22 +637,45 @@ impl AgentTerminal {
         }
     }
 
-    pub(crate) fn link_at_position(
-        &self,
+    fn link_at_position(
+        &mut self,
         position: gpui::Point<Pixels>,
         window: &mut Window,
     ) -> Option<String> {
+        self.ensure_snapshot_fresh();
         let (row, col) = self.mouse_grid_point(position, window);
         self.snapshot
             .cells
             .get(row)?
             .get(col)?
-            .link
-            .as_ref()
-            .cloned()
+            .link()
+            .map(str::to_string)
     }
 
-    fn on_mouse_down(
+    fn forward_mouse_button_report(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        position: gpui::Point<Pixels>,
+        modifiers: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = *self.term.mode();
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && !modifiers.shift
+            && let Some(code) = mouse_button_code(button)
+        {
+            self.ensure_snapshot_fresh();
+            let (row, col) = self.mouse_grid_point(position, window);
+            if let Some(bytes) = encode_mouse_report(row, col, code, pressed, modifiers, mode) {
+                self.write_bytes(&bytes);
+                self.stop_and_maybe_notify(cx);
+            }
+        }
+    }
+
+    pub(crate) fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -590,74 +684,56 @@ impl AgentTerminal {
         self.external_file_drag.finish();
         self.restore_focus_and_ime_context(window, cx);
         self.last_mouse_report = None;
-        self.trace_input(format!(
-            "mouse down button={:?} first_mouse={} control={} shift={} alt={} platform={}",
-            event.button,
-            event.first_mouse,
-            event.modifiers.control,
-            event.modifiers.shift,
-            event.modifiers.alt,
-            event.modifiers.platform
-        ));
+        self.trace_input_with(|| {
+            format!(
+                "mouse down button={:?} first_mouse={} modifiers={:?}",
+                event.button, event.first_mouse, event.modifiers
+            )
+        });
 
         if self
             .focus_activation_mouse
             .should_suppress_mouse_down(event.first_mouse, event.button)
         {
-            self.trace_input(format!(
-                "focus activation mouse suppressed button={:?}",
-                event.button
-            ));
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.trace_input_with(|| {
+                format!(
+                    "focus activation mouse suppressed button={:?}",
+                    event.button
+                )
+            });
+            return Self::stop_and_notify(cx);
         }
 
+        let m = event.modifiers;
         if event.button == MouseButton::Left
-            && event.modifiers.platform
-            && !event.modifiers.control
-            && !event.modifiers.alt
-            && !event.modifiers.shift
+            && m.platform
+            && !m.control
+            && !m.alt
+            && !m.shift
             && let Some(uri) = self.link_at_position(event.position, window)
         {
             cx.open_url(&uri);
             self.debug.set_note(Some(format!("opened url: {uri}")));
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            return Self::stop_and_notify(cx);
         }
 
-        if event.button == MouseButton::Left && event.modifiers.shift {
+        if event.button == MouseButton::Left && m.shift {
+            self.ensure_snapshot_fresh();
             let (row, col) = self.mouse_grid_point(event.position, window);
             self.start_selection(row, col, MouseButton::Left);
-            self.trace_input(format!(
-                "selection start button={:?} row={} col={}",
-                MouseButton::Left,
-                row,
-                col
-            ));
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.trace_input_with(|| format!("selection start button=Left row={row} col={col}"));
+            return Self::stop_and_notify(cx);
         }
 
-        let mode = *self.term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE)
-            && !event.modifiers.shift
-            && let Some(button_code) = mouse_button_code(event.button)
-        {
-            let (row, col) = self.mouse_grid_point(event.position, window);
-            if let Some(bytes) =
-                encode_mouse_report(row, col, button_code, true, event.modifiers, mode)
-            {
-                self.write_bytes(&bytes);
-                cx.stop_propagation();
-                cx.notify();
-            }
-        }
+        self.forward_mouse_button_report(event.button, true, event.position, m, window, cx);
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .external_file_drag
             .should_suppress_mouse_up(event.button)
@@ -668,51 +744,46 @@ impl AgentTerminal {
             .focus_activation_mouse
             .should_suppress_mouse_up(event.button)
         {
-            self.trace_input(format!(
-                "focus activation mouse release suppressed button={:?}",
-                event.button
-            ));
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.trace_input_with(|| {
+                format!(
+                    "focus activation mouse release suppressed button={:?}",
+                    event.button
+                )
+            });
+            return Self::stop_and_notify(cx);
         }
 
         if self.selection.is_dragging() && self.selection.drag_button() == Some(event.button) {
+            self.ensure_snapshot_fresh();
             let (row, col) = self.mouse_grid_point(event.position, window);
             self.update_selection_focus(row, col);
             let copied = self.copy_current_selection_to_clipboard(cx);
-            if copied {
-                self.debug
-                    .set_note(Some("selection copied to clipboard".to_string()));
-            } else {
-                self.debug
-                    .set_note(Some("selection empty, nothing copied".to_string()));
-            }
-            self.trace_input(format!(
-                "selection finish button={:?} row={} col={} copied={}",
-                event.button, row, col, copied
+            self.debug.set_note(Some(
+                if copied {
+                    "selection copied to clipboard"
+                } else {
+                    "selection empty, nothing copied"
+                }
+                .to_string(),
             ));
-            self.clear_selection();
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.trace_input_with(|| {
+                format!(
+                    "selection finish button={:?} row={row} col={col} copied={copied}",
+                    event.button
+                )
+            });
+            self.selection.clear();
+            return Self::stop_and_notify(cx);
         }
 
-        let mode = *self.term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE)
-            && !event.modifiers.shift
-            && let Some(button_code) = mouse_button_code(event.button)
-        {
-            let (row, col) = self.mouse_grid_point(event.position, window);
-            if let Some(bytes) =
-                encode_mouse_report(row, col, button_code, false, event.modifiers, mode)
-            {
-                self.write_bytes(&bytes);
-                cx.stop_propagation();
-                cx.notify();
-            }
-        }
-
+        self.forward_mouse_button_report(
+            event.button,
+            false,
+            event.position,
+            event.modifiers,
+            window,
+            cx,
+        );
         self.last_mouse_report = None;
     }
 
@@ -725,40 +796,31 @@ impl AgentTerminal {
         modifiers: gpui::Modifiers,
         mode: TermMode,
     ) -> bool {
-        let mut handled = false;
-
-        let y_code = if y_steps > 0 { 64 } else { 65 };
-        for _ in 0..y_steps.unsigned_abs() {
-            if let Some(bytes) = encode_mouse_report(row, col, y_code, true, modifiers, mode) {
-                self.write_bytes(&bytes);
-                handled = true;
+        let mut combined = Vec::new();
+        for (steps, pos_code, neg_code) in [(y_steps, 64u8, 65u8), (x_steps, 66u8, 67u8)] {
+            if steps == 0 {
+                continue;
+            }
+            let code = if steps > 0 { pos_code } else { neg_code };
+            if let Some(bytes) = encode_mouse_report(row, col, code, true, modifiers, mode) {
+                combined.reserve(bytes.len() * steps.unsigned_abs() as usize);
+                for _ in 0..steps.unsigned_abs() {
+                    combined.extend_from_slice(&bytes);
+                }
             }
         }
-
-        let x_code = if x_steps > 0 { 66 } else { 67 };
-        for _ in 0..x_steps.unsigned_abs() {
-            if let Some(bytes) = encode_mouse_report(row, col, x_code, true, modifiers, mode) {
-                self.write_bytes(&bytes);
-                handled = true;
-            }
+        if combined.is_empty() {
+            return false;
         }
-
-        handled
+        self.write_bytes(&combined);
+        true
     }
 
-    fn scroll_steps(&mut self, event: &ScrollWheelEvent, window: &mut Window) -> (i32, i32) {
+    fn scroll_steps(&mut self, event: &ScrollWheelEvent) -> (i32, i32) {
         match event.delta {
             ScrollDelta::Lines(lines) => (lines.x as i32, lines.y as i32),
             ScrollDelta::Pixels(pixels) => {
-                let cell_width = f32::from(
-                    measure_cell_width(
-                        window,
-                        &self.font_family,
-                        self.font_fallbacks.as_ref(),
-                        self.font_size,
-                    )
-                    .max(px(1.0)),
-                );
+                let cell_width = f32::from(self.cell_width.max(px(1.0)));
                 let line_height = f32::from(self.line_height().max(px(1.0)));
 
                 self.mouse_scroll_accum_x += f32::from(pixels.x);
@@ -781,42 +843,20 @@ impl AgentTerminal {
         window: &mut Window,
     ) -> (usize, usize) {
         let line_height = self.line_height().max(px(1.0));
-        let cell_width = measure_cell_width(
-            window,
-            &self.font_family,
-            self.font_fallbacks.as_ref(),
-            self.font_size,
-        )
-        .max(px(1.0));
+        let cell_width = self.cell_width.max(px(1.0));
 
         let origin = if let Some(bounds) = *self.canvas_bounds.lock() {
-            let dynamic_padding_y = terminal_content_padding_y(
-                bounds.size.height,
-                line_height,
-                self.grid_size.rows as usize,
-            );
-            point(
-                bounds.origin.x + TEXT_PADDING_X,
-                bounds.origin.y + dynamic_padding_y,
-            )
+            self.content_origin_for_bounds(bounds, line_height)
         } else {
-            // Pre-first-paint safety net: estimate origin from constants.
-            let title_bar_height = if self.show_title_bar {
-                CUSTOM_TITLE_BAR_HEIGHT
-            } else {
-                px(0.0)
-            };
             let status_height = if self.show_status_bar {
                 STATUS_BAR_HEIGHT
             } else {
                 px(0.0)
             };
-            let surface_height =
-                (window.viewport_size().height - title_bar_height - status_height).max(line_height);
+            let surface_height = (window.viewport_size().height - status_height).max(line_height);
             point(
                 TEXT_PADDING_X,
-                title_bar_height
-                    + status_height
+                status_height
                     + terminal_content_padding_y(
                         surface_height,
                         line_height,
@@ -837,11 +877,75 @@ impl AgentTerminal {
         // 相对 hover 高亮整体右偏。
         let col = match self.snapshot.cells.get(row) {
             Some(cells) if !cells.is_empty() => {
-                logical_col_for_visual_col(cells, raw_visual_col.floor()).min(max_col)
+                logical_col_for_visual_col_row(cells, raw_visual_col.floor()).min(max_col)
             }
             _ => (raw_visual_col.floor() as i32).clamp(0, max_col as i32) as usize,
         };
         (row, col)
+    }
+
+    fn stop_and_notify(cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn stop_and_maybe_notify(&self, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.show_status_bar {
+            cx.notify();
+        }
+    }
+
+    fn handle_paste_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_local_key_activity();
+        self.debug.record_key_event();
+        self.commit_marked_text_before_external_input(window, cx);
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if let Some(risk) = evaluate_paste_risk(&text) {
+            if self.paste_guard_prompt_open {
+                self.debug
+                    .set_note(Some("paste confirmation already open".to_string()));
+                return;
+            }
+            self.paste_guard_prompt_open = true;
+            let detail = format!(
+                "{} lines, {} chars, {:.0}% non-ASCII text.\nPaste anyway?",
+                risk.line_count,
+                risk.char_count,
+                risk.non_ascii_ratio * 100.0
+            );
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Large multi-line paste detected",
+                Some(&detail),
+                &["Paste", "Cancel"],
+                cx,
+            );
+            cx.spawn(
+                async move |this: gpui::WeakEntity<AgentTerminal>, cx: &mut gpui::AsyncApp| {
+                    let allowed = answer.await.ok() == Some(0);
+                    let _ = this.update(cx, move |this, cx| {
+                        this.paste_guard_prompt_open = false;
+                        if allowed {
+                            this.input_mirror.insert_at_cursor(&text);
+                            this.write_paste_input(&text);
+                            this.debug
+                                .set_note(Some("large paste confirmed".to_string()));
+                        } else {
+                            this.debug
+                                .set_note(Some("large paste canceled".to_string()));
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+            .detach();
+        } else {
+            self.input_mirror.insert_at_cursor(&text);
+            self.write_paste_input(&text);
+        }
     }
 
     pub(crate) fn on_key_down(
@@ -850,144 +954,66 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.refresh_convenience_state(cx);
-        self.trace_input(format!(
-            "keydown key={:?} key_char={:?} modifiers={:?}",
-            event.keystroke.key, event.keystroke.key_char, event.keystroke.modifiers
-        ));
-        self.log_input_event(
-            "keydown",
+        self.trace_input_with(|| {
+            format!(
+                "keydown key={:?} key_char={:?} modifiers={:?}",
+                event.keystroke.key, event.keystroke.key_char, event.keystroke.modifiers
+            )
+        });
+        self.log_input_event_with("keydown", || {
             json!({
-                "key": event.keystroke.key.clone(),
-                "key_char": event.keystroke.key_char.clone(),
+                "key": event.keystroke.key,
+                "key_char": event.keystroke.key_char,
                 "modifiers": format!("{:?}", event.keystroke.modifiers),
                 "input_line": self.input_log_text_value(self.input_mirror.line()),
                 "input_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
+            })
+        });
 
         self.run_key_down_automations(event, window, cx);
 
-        if is_zoom_in_shortcut(&event.keystroke) {
+        let zoom_delta = if is_zoom_in_shortcut(&event.keystroke) {
+            Some(px(FONT_SIZE_STEP))
+        } else if is_zoom_out_shortcut(&event.keystroke) {
+            Some(px(-FONT_SIZE_STEP))
+        } else {
+            None
+        };
+        if let Some(delta) = zoom_delta {
             self.debug.record_key_event();
-            self.adjust_font_size(px(FONT_SIZE_STEP), window);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        if is_zoom_out_shortcut(&event.keystroke) {
-            self.debug.record_key_event();
-            self.adjust_font_size(px(-FONT_SIZE_STEP), window);
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.adjust_font_size(delta, window);
+            return Self::stop_and_notify(cx);
         }
 
         if is_select_all_shortcut(&event.keystroke) {
+            self.ensure_snapshot_fresh();
             self.mark_local_key_activity();
             self.debug.record_key_event();
-            // Cmd+A 在这里的语义是"清空 shell 输入行"，只对行编辑器有意义。
-            // alt screen 里跑的是 vim/less 这类全屏应用，0x15 会被它们当作正常输入：
-            // 在 vim 插入模式下删掉整行，在 less 里产生意外按键。
+            // Cmd+A 清空 shell 输入行；alt screen（vim/less）下忽略避免误发 Ctrl-U。
             if self.snapshot.alt_screen {
                 self.trace_input("keydown cmd-a ignored on alt screen");
-                cx.stop_propagation();
-                cx.notify();
-                return;
+            } else {
+                self.input_mirror.clear();
+                self.write_bytes(&[0x15]);
+                self.trace_input("keydown cmd-a clear current input line");
             }
-            self.input_mirror.clear();
-            self.write_bytes(&[0x15]); // Ctrl-U clears shell input line.
-            self.trace_input("keydown cmd-a clear current input line");
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            return Self::stop_and_notify(cx);
         }
 
         if is_paste_shortcut(&event.keystroke) {
-            self.mark_local_key_activity();
-            self.debug.record_key_event();
-            // 组合进行中粘贴：先把 marked text 收尾。不然渲染层还在光标处画组合串、
-            // 真实光标被隐藏，而粘贴内容已经写进 PTY，提交后文本顺序与用户所见错乱，
-            // 影子模型的插入点也和实际字节序不一致。
-            //
-            // 放在这里而不是 write_paste_input 里，是因为大粘贴确认走的是异步分支
-            // （spawn 之后拿不到 window），而平台侧的 discardMarkedText 需要 window。
-            self.commit_marked_text_before_external_input(window, cx);
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                if let Some(risk) = evaluate_paste_risk(&text) {
-                    if self.paste_guard_prompt_open {
-                        self.debug
-                            .set_note(Some("paste confirmation already open".to_string()));
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-
-                    self.paste_guard_prompt_open = true;
-                    let detail = format!(
-                        "{} lines, {} chars, {:.0}% non-ASCII text.\nPaste anyway?",
-                        risk.line_count,
-                        risk.char_count,
-                        risk.non_ascii_ratio * 100.0
-                    );
-                    let answer = window.prompt(
-                        PromptLevel::Warning,
-                        "Large multi-line paste detected",
-                        Some(&detail),
-                        &["Paste", "Cancel"],
-                        cx,
-                    );
-                    let text_to_paste = text.to_string();
-
-                    cx.spawn(
-                        async move |this: gpui::WeakEntity<AgentTerminal>,
-                                    cx: &mut gpui::AsyncApp| {
-                            let paste_allowed = answer.await.ok() == Some(0);
-                            let _ = this.update(cx, move |this, cx| {
-                                this.paste_guard_prompt_open = false;
-                                if paste_allowed {
-                                    this.insert_input_text_at_cursor(&text_to_paste);
-                                    this.write_paste_input(&text_to_paste);
-                                    this.debug
-                                        .set_note(Some("large paste confirmed".to_string()));
-                                } else {
-                                    this.debug
-                                        .set_note(Some("large paste canceled".to_string()));
-                                }
-                                cx.notify();
-                            });
-                        },
-                    )
-                    .detach();
-
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-
-                self.insert_input_text_at_cursor(&text);
-                self.write_paste_input(&text);
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            self.handle_paste_shortcut(window, cx);
+            return Self::stop_and_notify(cx);
         }
 
-        let terminal_mode = *self.term.mode();
+        let mode = *self.term.mode();
         if should_defer_to_text_input(&event.keystroke, self.option_as_meta)
-            && !terminal_mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+            && !mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
         {
             self.mark_local_key_activity();
             self.trace_input("keydown deferred to text input handler");
-            self.log_input_event(
+            self.log_input_event_with(
                 "keydown_deferred_to_text_input",
-                json!({
-                    "key": event.keystroke.key.clone(),
-                    "key_char": event.keystroke.key_char.clone(),
-                }),
+                || json!({ "key": event.keystroke.key, "key_char": event.keystroke.key_char }),
             );
             return;
         }
@@ -997,47 +1023,49 @@ impl AgentTerminal {
         } else {
             KittyKeyEventType::Press
         };
-        if let Some(bytes) = encode_keystroke_with_mode(&event.keystroke, terminal_mode, event_type)
-        {
-            self.mark_local_key_activity();
-            self.debug.record_key_event();
-            let before_line = self.input_mirror.line().to_string();
-            let before_cursor = self.input_mirror.cursor_utf16();
-            let enter_probe_id = if event.keystroke.key.eq_ignore_ascii_case("enter") {
-                Some(self.start_enter_latency_probe(&before_line))
-            } else {
-                None
-            };
-            let high_priority_control = is_high_priority_control_bytes(&bytes);
-
-            if high_priority_control {
-                self.write_bytes(&bytes);
-                if let Some(probe_id) = enter_probe_id {
-                    self.mark_enter_latency_write_done(probe_id, bytes.len());
-                }
+        let Some(bytes) = encode_keystroke_with_mode(&event.keystroke, mode, event_type) else {
+            return;
+        };
+        self.mark_local_key_activity();
+        self.debug.record_key_event();
+        let log_before = self.input_logger.is_some().then(|| {
+            (
+                self.input_mirror.line().to_string(),
+                self.input_mirror.cursor_utf16(),
+            )
+        });
+        let enter_probe = log_before
+            .as_ref()
+            .filter(|_| event.keystroke.key.eq_ignore_ascii_case("enter"))
+            .and_then(|(before_line, _)| self.start_enter_latency_probe(before_line));
+        let high_prio = is_high_priority_control_bytes(&bytes);
+        let dispatch = |this: &mut Self| {
+            this.write_bytes(&bytes);
+            if let Some(id) = enter_probe {
+                this.mark_enter_latency_write_done(id, bytes.len());
             }
-            self.apply_terminal_bytes_to_input_line(&bytes);
-            self.log_input_event(
-                "keydown_encoded",
+        };
+        if high_prio {
+            dispatch(self);
+        }
+        self.input_mirror.apply_terminal_bytes(&bytes);
+        if let Some((before_line, before_cursor)) = log_before {
+            self.log_input_event_with("keydown_encoded", || {
                 json!({
-                    "key": event.keystroke.key.clone(),
+                    "key": event.keystroke.key,
                     "bytes_hex": bytes_to_hex(&bytes),
-                    "high_priority_control": high_priority_control,
+                    "high_priority_control": high_prio,
                     "before_line": self.input_log_text_value(&before_line),
                     "before_cursor_utf16": before_cursor,
                     "after_line": self.input_log_text_value(self.input_mirror.line()),
                     "after_cursor_utf16": self.input_mirror.cursor_utf16(),
-                }),
-            );
-            if !high_priority_control {
-                self.write_bytes(&bytes);
-                if let Some(probe_id) = enter_probe_id {
-                    self.mark_enter_latency_write_done(probe_id, bytes.len());
-                }
-            }
-            cx.stop_propagation();
-            cx.notify();
+                })
+            });
         }
+        if !high_prio {
+            dispatch(self);
+        }
+        self.stop_and_maybe_notify(cx);
     }
 
     fn run_key_down_automations(
@@ -1063,9 +1091,9 @@ impl AgentTerminal {
                 AutomationAction::SelectInputSource { source_id } => {
                     match input_method::select_input_source(&source_id) {
                         Ok(()) => {
-                            self.trace_input(format!(
-                                "automation selected input source {source_id}"
-                            ));
+                            self.trace_input_with(|| {
+                                format!("automation selected input source {source_id}")
+                            });
                         }
                         Err(err) => {
                             let message = format!(
@@ -1098,36 +1126,45 @@ impl AgentTerminal {
             return;
         }
 
-        self.trace_input(format!(
-            "keyup key={:?} key_char={:?} modifiers={:?}",
-            event.keystroke.key, event.keystroke.key_char, event.keystroke.modifiers
-        ));
+        self.trace_input_with(|| {
+            format!(
+                "keyup key={:?} key_char={:?} modifiers={:?}",
+                event.keystroke.key, event.keystroke.key_char, event.keystroke.modifiers
+            )
+        });
         if let Some(bytes) =
             encode_keystroke_with_mode(&event.keystroke, terminal_mode, KittyKeyEventType::Release)
         {
             self.mark_local_key_activity();
             self.debug.record_key_event();
             self.write_bytes(&bytes);
-            self.log_input_event(
+            self.log_input_event_with(
                 "keyup_encoded",
-                json!({
-                    "key": event.keystroke.key.clone(),
-                    "bytes_hex": bytes_to_hex(&bytes),
-                }),
+                || json!({ "key": event.keystroke.key, "bytes_hex": bytes_to_hex(&bytes) }),
             );
-            cx.stop_propagation();
-            cx.notify();
+            self.stop_and_maybe_notify(cx);
         }
     }
 
-    pub(crate) fn trace_input(&self, message: impl AsRef<str>) {
+    pub(crate) fn trace_input(&self, message: &str) {
         if self.input_trace {
-            eprintln!("[input-trace] {}", message.as_ref());
+            eprintln!("[input-trace] {message}");
         }
     }
 
-    pub(crate) fn log_input_event(&self, event: &str, mut fields: serde_json::Value) {
+    pub(crate) fn trace_input_with(&self, message: impl FnOnce() -> String) {
+        if self.input_trace {
+            eprintln!("[input-trace] {}", message());
+        }
+    }
+
+    pub(crate) fn log_input_event_with(
+        &self,
+        event: &str,
+        build_fields: impl FnOnce() -> serde_json::Value,
+    ) {
         if let Some(logger) = &self.input_logger {
+            let mut fields = build_fields();
             if let Some(fields) = fields.as_object_mut() {
                 fields.insert("alt_screen".into(), json!(self.snapshot.alt_screen));
             }
@@ -1148,27 +1185,23 @@ impl AgentTerminal {
     }
 
     pub(crate) fn apply_external_ax_input_state(&mut self, state: NativeAxInputState) -> bool {
-        if self.snapshot.alt_screen {
-            self.log_input_event(
-                "ax_override_skipped",
-                json!({
-                    "reason": "alt_screen",
-                    "ax_line": self.input_log_text_value(&state.text),
-                    "ax_cursor_utf16": state.cursor_utf16,
-                }),
-            );
-            return false;
-        }
-        if self.ime_marked_text.is_some() {
+        self.ensure_snapshot_fresh();
+        let skip_reason = if self.snapshot.alt_screen {
+            Some("alt_screen")
+        } else if self.ime_marked_text.is_some() {
             self.trace_input("ax override skipped during ime composition");
-            self.log_input_event(
-                "ax_override_skipped",
+            Some("ime_composing")
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            self.log_input_event_with("ax_override_skipped", || {
                 json!({
-                    "reason": "ime_composing",
+                    "reason": reason,
                     "ax_line": self.input_log_text_value(&state.text),
                     "ax_cursor_utf16": state.cursor_utf16,
-                }),
-            );
+                })
+            });
             return false;
         }
 
@@ -1178,54 +1211,51 @@ impl AgentTerminal {
         {
             return false;
         }
-        let screen_match = self.ax_text_matches_screen_context(&state.text);
-        if !screen_match {
-            let reason = if self.ax_text_has_probable_prefix_noise(&state.text) {
+        if !self.ax_text_matches_screen_context(&state.text) {
+            let reason = if probable_ascii_prefix_noise(&state.text, self.input_mirror.line()) {
                 "probable_prefix_noise"
             } else {
                 "screen_mismatch"
             };
-            self.trace_input(format!(
-                "ax override rejected ({}) model={} ax={}",
-                reason,
-                summarize_text_for_trace(self.input_mirror.line()),
-                summarize_text_for_trace(&state.text)
-            ));
-            self.log_input_event(
-                "ax_override_rejected",
+            self.trace_input_with(|| {
+                format!(
+                    "ax override rejected ({}) model={} ax={}",
+                    reason,
+                    summarize_text_for_trace(self.input_mirror.line()),
+                    summarize_text_for_trace(&state.text)
+                )
+            });
+            self.log_input_event_with("ax_override_rejected", || {
                 json!({
                     "reason": reason,
                     "model_line": self.input_log_text_value(self.input_mirror.line()),
                     "ax_line": self.input_log_text_value(&state.text),
                     "ax_cursor_utf16": cursor_utf16,
-                }),
-            );
+                })
+            });
             return false;
         }
 
-        self.trace_input(format!(
-            "ax override text={} cursor_utf16={}",
-            summarize_text_for_trace(&state.text),
-            cursor_utf16
-        ));
+        self.trace_input_with(|| {
+            format!(
+                "ax override text={} cursor_utf16={}",
+                summarize_text_for_trace(&state.text),
+                cursor_utf16
+            )
+        });
 
         self.input_mirror.set_state(state.text, cursor_utf16);
         // 这里**必须**丢弃而不是提交：外部工具是整行替换，提交会先往 PTY 写一段
         // 随后又被上面这行覆盖掉的文本，让 PTY 与模型直接分叉。
         self.ime_marked_text = None;
         self.rewrite_terminal_input_line();
-        self.log_input_event(
-            "ax_override_applied",
+        self.log_input_event_with("ax_override_applied", || {
             json!({
                 "input_line": self.input_log_text_value(self.input_mirror.line()),
                 "input_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
+            })
+        });
         true
-    }
-
-    pub(crate) fn selection_bounds(&self) -> Option<(SelectionPoint, SelectionPoint)> {
-        self.selection.bounds()
     }
 
     fn start_selection(&mut self, row: usize, col: usize, button: MouseButton) {
@@ -1238,20 +1268,14 @@ impl AgentTerminal {
         self.selection.update_focus(point)
     }
 
-    fn clear_selection(&mut self) {
-        self.selection.clear();
-    }
-
-    fn current_selection_text(&self) -> Option<String> {
-        let (start, end) = self.selection_bounds()?;
-        let text = extract_selection_text(&self.snapshot.cells, start, end);
-        if text.is_empty() { None } else { Some(text) }
-    }
-
     fn copy_current_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.current_selection_text() else {
+        let Some((start, end)) = self.selection.bounds() else {
             return false;
         };
+        let text = extract_selection_text(&self.snapshot.cells, start, end);
+        if text.is_empty() {
+            return false;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
@@ -1278,10 +1302,8 @@ impl AgentTerminal {
         {
             return false;
         }
-        match self.last_local_key_event_at {
-            Some(last_event) => last_event.elapsed() >= AX_OVERRIDE_GUARD_WINDOW,
-            None => true,
-        }
+        self.last_local_key_event_at
+            .is_none_or(|last_event| last_event.elapsed() >= AX_OVERRIDE_GUARD_WINDOW)
     }
 
     fn mark_local_key_activity(&mut self) {
@@ -1305,31 +1327,14 @@ impl AgentTerminal {
             return true;
         }
 
-        let mut row_before_cursor = String::new();
-        let mut covered_until_col = 0usize;
-        for (col_index, cell) in row.iter().enumerate() {
-            if col_index > self.snapshot.cursor_col {
-                break;
-            }
-            if col_index < covered_until_col {
-                continue;
-            }
-            cell.push_text_to(&mut row_before_cursor);
-            covered_until_col = col_index.saturating_add(cell_advance_cols(cell));
-        }
-
-        let row_before_cursor = row_before_cursor.trim_end();
-        let visible_row = visible_row.trim_end();
+        let before_end = (self.snapshot.cursor_col + 1).min(row.len());
+        let row_before_cursor = row_text_without_wide_spacers(&row[..before_end]);
         ax_text_matches_visible_input_context(
             ax_text,
             self.input_mirror.line(),
-            visible_row,
-            row_before_cursor,
+            visible_row.trim_end(),
+            row_before_cursor.trim_end(),
         )
-    }
-
-    fn ax_text_has_probable_prefix_noise(&self, ax_text: &str) -> bool {
-        probable_ascii_prefix_noise(ax_text, self.input_mirror.line())
     }
 }
 
@@ -1394,18 +1399,8 @@ fn encode_mouse_report(
     }
 }
 
-fn mouse_modifiers(modifiers: gpui::Modifiers) -> u8 {
-    let mut mods = 0u8;
-    if modifiers.shift {
-        mods = mods.saturating_add(4);
-    }
-    if modifiers.alt {
-        mods = mods.saturating_add(8);
-    }
-    if modifiers.control {
-        mods = mods.saturating_add(16);
-    }
-    mods
+fn mouse_modifiers(m: gpui::Modifiers) -> u8 {
+    u8::from(m.shift) * 4 + u8::from(m.alt) * 8 + u8::from(m.control) * 16
 }
 
 fn encode_normal_mouse_report(row: usize, col: usize, button: u8, utf8: bool) -> Option<Vec<u8>> {
@@ -1415,45 +1410,26 @@ fn encode_normal_mouse_report(row: usize, col: usize, button: u8, utf8: bool) ->
     }
 
     let mut msg = vec![b'\x1b', b'[', b'M', 32u8.saturating_add(button)];
-
-    if utf8 && col >= 95 {
-        msg.extend(encode_normal_mouse_pos(col));
-    } else {
-        msg.push(32u8.saturating_add(1u8).saturating_add(col as u8));
+    for pos in [col, row] {
+        let value = 33 + pos;
+        if utf8 && pos >= 95 {
+            msg.extend_from_slice(&[(0xC0 + value / 64) as u8, (0x80 + (value & 63)) as u8]);
+        } else {
+            msg.push(value as u8);
+        }
     }
-
-    if utf8 && row >= 95 {
-        msg.extend(encode_normal_mouse_pos(row));
-    } else {
-        msg.push(32u8.saturating_add(1u8).saturating_add(row as u8));
-    }
-
     Some(msg)
-}
-
-fn encode_normal_mouse_pos(pos: usize) -> [u8; 2] {
-    let value = 32 + 1 + pos;
-    let first = 0xC0 + value / 64;
-    let second = 0x80 + (value & 63);
-    [first as u8, second as u8]
 }
 
 fn encode_alt_scroll_bytes(x_steps: i32, y_steps: i32) -> Vec<u8> {
     let mut content =
         Vec::with_capacity(3 * (x_steps.unsigned_abs() + y_steps.unsigned_abs()) as usize);
-
-    for _ in 0..y_steps.unsigned_abs() {
-        content.push(0x1b);
-        content.push(b'O');
-        content.push(if y_steps > 0 { b'A' } else { b'B' });
+    for (steps, pos, neg) in [(y_steps, b'A', b'B'), (x_steps, b'D', b'C')] {
+        let code = if steps > 0 { pos } else { neg };
+        for _ in 0..steps.unsigned_abs() {
+            content.extend_from_slice(&[0x1b, b'O', code]);
+        }
     }
-
-    for _ in 0..x_steps.unsigned_abs() {
-        content.push(0x1b);
-        content.push(b'O');
-        content.push(if x_steps > 0 { b'D' } else { b'C' });
-    }
-
     content
 }
 
@@ -1466,87 +1442,48 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 判断这次粘贴是否需要用户确认。
-///
-/// 之前三个条件是**与**关系：≥4 行 **且** ≥120 字符 **且** 非 ASCII 占比 ≥35%。
-/// 于是最典型的危险粘贴——纯 ASCII 的多行 `curl … | sh`——一条都不满足，
-/// 完全不触发确认。而 `write_paste_input` 会把 `\n` 全转成 `\r`，等于逐行回车执行。
-/// 非 ASCII 占比高本来是用来抓"看不出内容的伪装文本"的，它不该是危险的**前提**。
-///
-/// 现在拆成两个独立触发条件：
-/// - 多行（会被逐行执行），或
-/// - 体量大且非 ASCII 占比高（内容不可目视核对）
+/// 判断粘贴是否需用户确认（SEC-7）：多行（会被逐行执行）或体量大且非 ASCII 占比高。
 fn evaluate_paste_risk(text: &str) -> Option<PasteRisk> {
     let line_count = text.lines().count().max(1);
-    let char_count = text.chars().count();
-
-    let mut visible_chars = 0usize;
-    let mut non_ascii_chars = 0usize;
+    let (mut char_count, mut visible_chars, mut non_ascii_chars) = (0usize, 0usize, 0usize);
     for ch in text.chars() {
-        if ch.is_control() || ch.is_whitespace() {
-            continue;
-        }
-        visible_chars += 1;
-        if !ch.is_ascii() {
-            non_ascii_chars += 1;
+        char_count += 1;
+        if !ch.is_control() && !ch.is_whitespace() {
+            visible_chars += 1;
+            non_ascii_chars += usize::from(!ch.is_ascii());
         }
     }
-
     if visible_chars == 0 {
         return None;
     }
-
     let non_ascii_ratio = non_ascii_chars as f32 / visible_chars as f32;
-
-    let multiline_execution_risk = line_count >= PASTE_GUARD_MIN_LINES;
-    let opaque_bulk_risk =
-        char_count >= PASTE_GUARD_MIN_CHARS && non_ascii_ratio >= PASTE_GUARD_NON_ASCII_RATIO;
-
-    if !multiline_execution_risk && !opaque_bulk_risk {
-        return None;
-    }
-
-    Some(PasteRisk {
-        line_count,
-        char_count,
-        non_ascii_ratio,
-    })
+    (line_count >= PASTE_GUARD_MIN_LINES
+        || (char_count >= PASTE_GUARD_MIN_CHARS && non_ascii_ratio >= PASTE_GUARD_NON_ASCII_RATIO))
+        .then_some(PasteRisk {
+            line_count,
+            char_count,
+            non_ascii_ratio,
+        })
 }
 
 fn dropped_paths_text(paths: &[PathBuf]) -> String {
+    let cwd = std::env::current_dir().ok();
     paths
         .iter()
-        .map(|path| shell_escape_path(&absolute_path(path)))
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.as_ref().map_or_else(|| p.to_path_buf(), |c| c.join(p))
+            };
+            shell_escape_path(&abs)
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn absolute_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    }
-}
-
 fn shell_escape_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if text.is_empty() {
-        return "''".to_string();
-    }
-    let mut escaped = String::with_capacity(text.len() + 2);
-    escaped.push('\'');
-    for ch in text.chars() {
-        if ch == '\'' {
-            escaped.push_str("'\\''");
-        } else {
-            escaped.push(ch);
-        }
-    }
-    escaped.push('\'');
-    escaped
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 /// 重写输入行后把 shell 光标退回原位要发的左箭头次数，按**字符**计（COR-4）。
@@ -1609,212 +1546,6 @@ fn ime_selection_for_marked_text(marked_text: Option<&str>) -> UTF16Selection {
     UTF16Selection {
         range: caret..caret,
         reversed: false,
-    }
-}
-
-impl EntityInputHandler for AgentTerminal {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        adjusted_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        if let Some(marked_text) = self.ime_marked_text.as_ref() {
-            let len = marked_text.encode_utf16().count();
-            if len == 0 {
-                *adjusted_range = Some(0..0);
-                return Some(String::new());
-            }
-
-            let start = range.start.min(len);
-            let end = range.end.min(len);
-            if start >= end {
-                // 空 range 查询返回空串（COR-15）：此前返回整个 marked text 并把
-                // range 改写成 0..len，IME 拿到与询问语义不符的答案。
-                *adjusted_range = Some(start..start);
-                return Some(String::new());
-            }
-
-            *adjusted_range = Some(start..end);
-            return Some(utf16_substring(marked_text, start..end).unwrap_or_default());
-        }
-
-        *adjusted_range = None;
-        None
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        // 这里描述本地组合串，不是 shell 输入行。tmux 的备用屏幕也需要有效
-        // 插入点；返回 None 会被 AppKit 转为 NSNotFound，影响听写启动。
-        let selection = ime_selection_for_marked_text(self.ime_marked_text.as_deref());
-        self.log_input_event(
-            "ime_selected_text_range",
-            json!({ "caret_utf16": selection.range.end }),
-        );
-        Some(selection)
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        self.ime_marked_text
-            .as_ref()
-            .map(|text| 0..text.encode_utf16().count())
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // NSTextInputClient 规定 unmarkText 要"把 marked text 作为正常文本插入"，
-        // 不是丢弃。某些输入法（以及切换输入源、系统强制结束组合）走的正是这条路
-        // 收尾——此前那一整段拼音会静默消失。
-        let committed = self.commit_ime_marked_text();
-        self.log_input_event("ime_unmark_text", json!({ "committed": committed }));
-        self.trace_input(format!("ime unmark_text committed={committed}"));
-        window.invalidate_character_coordinates();
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // 这里**必须**丢弃而不是提交：输入法正在提交最终文本，它就在下面的 `text`
-        // 参数里，再提交一次 marked text 会变成双重插入。
-        // 记住"是否存在组合"：组合提交时 AppKit 传来的 replacement_range 指向的是
-        // **marked 区间**（相对组合串），拿它去改已提交的输入行会毁掉行首内容。
-        let had_marked_text = self.ime_marked_text.take().is_some();
-        self.trace_input(format!(
-            "ime replace_text_in_range len={} text={}",
-            text.len(),
-            summarize_text_for_trace(text)
-        ));
-        self.log_input_event(
-            "ime_replace_text_in_range",
-            json!({
-                "replacement_range": format!("{:?}", range),
-                "text": self.input_log_text_value(text),
-                "before_line": self.input_log_text_value(self.input_mirror.line()),
-                "before_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
-
-        // 带 range 的替换（听写、自动纠错、日文再变换改**已提交**文本）走影子模型
-        // 重写（COR-13）：改模型里的对应区间，然后整行 Ctrl-U 重写并退回光标。
-        // 此前忽略 range 退化为追加，纠错结果会重复输入。仅在"无组合、主屏、
-        // range 落在行内"时走这条路；组合提交（range 指 marked 区间）与
-        // alt-screen（vim 等没有可信的行模型）保持追加行为。
-        if let Some(range) = range
-            && !had_marked_text
-            && !self.snapshot.alt_screen
-            && range.start < range.end
-            && range.end <= self.input_line_len_utf16()
-        {
-            self.input_mirror
-                .replace_range_utf16(range.start, range.end, text);
-            self.rewrite_terminal_input_line();
-        } else {
-            self.insert_input_text_at_cursor(text);
-            self.write_text_input(text);
-        }
-        self.log_input_event(
-            "ime_replace_text_in_range_applied",
-            json!({
-                "after_line": self.input_log_text_value(self.input_mirror.line()),
-                "after_cursor_utf16": self.input_mirror.cursor_utf16(),
-            }),
-        );
-        window.invalidate_character_coordinates();
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.trace_input(format!("ime replace_and_mark_text len={}", new_text.len()));
-        self.log_input_event(
-            "ime_replace_and_mark_text",
-            json!({
-                "text": self.input_log_text_value(new_text),
-                "replacement_range": format!("{:?}", range),
-                "selected_range": format!("{:?}", new_selected_range),
-            }),
-        );
-        self.ime_marked_text = if new_text.is_empty() {
-            None
-        } else {
-            Some(new_text.to_string())
-        };
-        window.invalidate_character_coordinates();
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let mut bounds = self.ime_cursor_bounds(element_bounds, window);
-        if let Some(marked_text) = self.ime_marked_text.as_ref() {
-            // 候选窗横向偏移按**真实字形宽度**计（COR-5）：渲染用 shape_line 画
-            // 组合串，这里必须用同一把尺子量 range 起点之前的前缀。此前按"每个
-            // UTF-16 单元一个半角格"推算，假名/已上屏汉字（1 单元、双宽）下
-            // 候选窗会向左偏掉组合长度的一半。
-            let prefix = utf16_substring(
-                marked_text,
-                0..range_utf16.start.min(marked_text.encode_utf16().count()),
-            )
-            .unwrap_or_default();
-            if !prefix.is_empty() {
-                let font = crate::render::build_terminal_font(
-                    &self.font_family,
-                    self.font_fallbacks.as_ref(),
-                );
-                let run = gpui::TextRun {
-                    len: prefix.len(),
-                    font,
-                    color: gpui::Hsla::default(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped =
-                    window
-                        .text_system()
-                        .shape_line(prefix.into(), self.font_size, &[run], None);
-                bounds.origin.x += shaped.width;
-            }
-        }
-        Some(bounds)
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: gpui::Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        None
-    }
-
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        true
     }
 }
 

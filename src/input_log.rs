@@ -57,11 +57,7 @@ impl InputLogger {
                     payload.insert("event".to_string(), json!(record.event));
 
                     match record.fields {
-                        Value::Object(map) => {
-                            for (k, v) in map {
-                                payload.insert(k, v);
-                            }
-                        }
+                        Value::Object(map) => payload.extend(map),
                         other => {
                             payload.insert("fields".to_string(), other);
                         }

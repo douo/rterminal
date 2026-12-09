@@ -12,8 +12,7 @@ pub struct SixelImage {
 }
 
 pub fn decode_sixel_payload(row: usize, col: usize, bytes: &[u8]) -> Option<SixelImage> {
-    let mut decoder = SixelDecoder::new(row, col);
-    decoder.decode(bytes)
+    SixelDecoder::new(row, col).decode(bytes)
 }
 
 pub fn decode_tmux_passthrough_sixel(row: usize, col: usize, bytes: &[u8]) -> Option<SixelImage> {
@@ -76,15 +75,15 @@ impl SixelDecoder {
         }
     }
 
-    fn decode(&mut self, bytes: &[u8]) -> Option<SixelImage> {
+    fn decode(mut self, bytes: &[u8]) -> Option<SixelImage> {
         let mut i = 0;
         let mut repeat = 1usize;
 
         while i < bytes.len() {
             match bytes[i] {
                 b'#' => {
-                    let (params, next) = parse_params(bytes, i + 1);
-                    self.apply_color_params(&params);
+                    let (params, len, next) = parse_params(bytes, i + 1);
+                    self.apply_color_params(&params[..len]);
                     i = next;
                 }
                 b'!' => {
@@ -93,8 +92,8 @@ impl SixelDecoder {
                     i = next;
                 }
                 b'"' => {
-                    let (params, next) = parse_params(bytes, i + 1);
-                    self.apply_raster_attributes(&params);
+                    let (params, len, next) = parse_params(bytes, i + 1);
+                    self.apply_raster_attributes(&params[..len]);
                     i = next;
                 }
                 b'$' => {
@@ -154,53 +153,55 @@ impl SixelDecoder {
     }
 
     fn draw_sixel(&mut self, bits: u8, repeat: usize) {
-        for _ in 0..repeat {
-            for bit in 0..6 {
-                if bits & (1 << bit) != 0 {
-                    self.set_pixel(self.x, self.y + bit);
-                }
+        let start_x = self.x;
+        let end_x = start_x.saturating_add(repeat);
+        self.x = end_x;
+
+        if repeat == 0 || start_x >= MAX_SIXEL_DIMENSION || self.y >= MAX_SIXEL_DIMENSION {
+            return;
+        }
+
+        let max_bit_rows = if bits == 0 {
+            1
+        } else {
+            (8 - bits.leading_zeros()) as usize
+        };
+        let max_y_needed = self.y.saturating_add(max_bit_rows).min(MAX_SIXEL_DIMENSION);
+        let max_cols_by_pixels = MAX_SIXEL_PIXELS / max_y_needed.max(1);
+        let clamped_end_x = end_x.min(MAX_SIXEL_DIMENSION).min(max_cols_by_pixels);
+        if clamped_end_x <= start_x {
+            return;
+        }
+
+        self.ensure_canvas(clamped_end_x, max_y_needed);
+        let write_end_x = clamped_end_x.min(self.width);
+        if write_end_x <= start_x {
+            return;
+        }
+
+        // 空列（'?'，全透明）同样计入图像宽度：无 `"` 光栅声明且以透明列收尾
+        // 的图片，宽度以最右一个被**描述过**的列为准，而不是最右一个置位像素。
+        self.max_x = self.max_x.max(write_end_x);
+        if bits == 0 {
+            return;
+        }
+
+        let color = self.palette[self.color_index];
+        for bit in 0..6 {
+            if bits & (1 << bit) == 0 {
+                continue;
             }
-            // 空列（'?'，全透明）同样计入图像宽度：无 `"` 光栅声明且以透明列收尾
-            // 的图片，宽度以最右一个被**描述过**的列为准，而不是最右一个置位像素。
-            self.mark_column(self.x, self.y);
-            self.x = self.x.saturating_add(1);
+            let py = self.y + bit;
+            if py >= self.height {
+                break;
+            }
+            let row_start = (py * self.width + start_x) * 4;
+            let row_end = (py * self.width + write_end_x) * 4;
+            for pixel in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+            self.max_y = self.max_y.max(py + 1);
         }
-    }
-
-    /// 与 [`Self::set_pixel`] 相同的越界/容量防护，但只扩画布并推进 `max_x`，
-    /// 不写像素（保持透明）。
-    fn mark_column(&mut self, x: usize, y: usize) {
-        if x >= MAX_SIXEL_DIMENSION || y >= MAX_SIXEL_DIMENSION {
-            return;
-        }
-        if x.saturating_add(1).saturating_mul(y.saturating_add(1)) > MAX_SIXEL_PIXELS {
-            return;
-        }
-
-        self.ensure_canvas(x + 1, y + 1);
-        if x >= self.width {
-            return;
-        }
-        self.max_x = self.max_x.max(x + 1);
-    }
-
-    fn set_pixel(&mut self, x: usize, y: usize) {
-        if x >= MAX_SIXEL_DIMENSION || y >= MAX_SIXEL_DIMENSION {
-            return;
-        }
-        if x.saturating_add(1).saturating_mul(y.saturating_add(1)) > MAX_SIXEL_PIXELS {
-            return;
-        }
-
-        self.ensure_canvas(x + 1, y + 1);
-        if x >= self.width || y >= self.height {
-            return;
-        }
-
-        let offset = (y * self.width + x) * 4;
-        self.pixels[offset..offset + 4].copy_from_slice(&self.palette[self.color_index]);
-        self.max_x = self.max_x.max(x + 1);
-        self.max_y = self.max_y.max(y + 1);
     }
 
     fn ensure_canvas(&mut self, min_width: usize, min_height: usize) {
@@ -234,19 +235,26 @@ impl SixelDecoder {
         self.pixels = next;
     }
 
-    fn finish(&self) -> Option<SixelImage> {
+    fn finish(mut self) -> Option<SixelImage> {
         let width = self.declared_width.unwrap_or(self.max_x).max(self.max_x);
         let height = self.declared_height.unwrap_or(self.max_y).max(self.max_y);
         if width == 0 || height == 0 || width > self.width || height > self.height {
             return None;
         }
 
-        let mut rgba = vec![0; width * height * 4];
-        for y in 0..height {
-            let source = y * self.width * 4;
-            let target = y * width * 4;
-            rgba[target..target + width * 4].copy_from_slice(&self.pixels[source..source + width * 4]);
-        }
+        let rgba = if width == self.width {
+            self.pixels.truncate(width * height * 4);
+            self.pixels
+        } else {
+            let mut rgba = vec![0; width * height * 4];
+            for y in 0..height {
+                let source = y * self.width * 4;
+                let target = y * width * 4;
+                rgba[target..target + width * 4]
+                    .copy_from_slice(&self.pixels[source..source + width * 4]);
+            }
+            rgba
+        };
 
         Some(SixelImage {
             row: self.row,
@@ -264,8 +272,9 @@ fn grow_dimension(current: usize, needed: usize, declared: Option<usize>) -> usi
     needed.max(declared).max(doubled).min(MAX_SIXEL_DIMENSION)
 }
 
-fn parse_params(bytes: &[u8], mut index: usize) -> (Vec<usize>, usize) {
-    let mut params = Vec::new();
+fn parse_params(bytes: &[u8], mut index: usize) -> ([usize; 5], usize, usize) {
+    let mut params = [0usize; 5];
+    let mut len = 0usize;
     let mut value = None::<usize>;
 
     while let Some(&byte) = bytes.get(index) {
@@ -276,18 +285,24 @@ fn parse_params(bytes: &[u8], mut index: usize) -> (Vec<usize>, usize) {
                 index += 1;
             }
             b';' => {
-                params.push(value.take().unwrap_or(0));
+                if len < params.len() {
+                    params[len] = value.take().unwrap_or(0);
+                    len += 1;
+                } else {
+                    value = None;
+                }
                 index += 1;
             }
             _ => break,
         }
     }
 
-    if value.is_some() || !params.is_empty() {
-        params.push(value.unwrap_or(0));
+    if (value.is_some() || len > 0) && len < params.len() {
+        params[len] = value.unwrap_or(0);
+        len += 1;
     }
 
-    (params, index)
+    (params, len, index)
 }
 
 fn parse_number(bytes: &[u8], mut index: usize) -> (Option<usize>, usize) {

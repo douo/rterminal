@@ -7,71 +7,218 @@
 //! 不要在渲染或输入模块里再抄一份。**
 
 use std::collections::HashSet;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use alacritty_terminal::term::cell::{Cell, Flags};
+#[cfg(test)]
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor};
 
-use crate::color::{ansi_bg_to_hsla, ansi_to_hsla};
+use crate::color::ColorLut;
+
+pub(crate) const FLAG_BOLD: u8 = 1 << 0;
+pub(crate) const FLAG_ITALIC: u8 = 1 << 1;
+pub(crate) const FLAG_UNDERLINE: u8 = 1 << 2;
+pub(crate) const FLAG_UNDERCURL: u8 = 1 << 3;
+pub(crate) const FLAG_STRIKETHROUGH: u8 = 1 << 4;
+const FLAG_SPANS_NEXT_COL: u8 = 1 << 5;
+const FLAG_EXPANDS_LAYOUT: u8 = 1 << 6;
+const FLAG_HAS_BG: u8 = 1 << 7;
+const STYLE_FLAGS_MASK: u8 =
+    FLAG_BOLD | FLAG_ITALIC | FLAG_UNDERLINE | FLAG_UNDERCURL | FLAG_STRIKETHROUGH;
+
+#[derive(Clone, Default)]
+struct CellExtra {
+    zerowidth: Box<[char]>,
+    link: Option<Arc<str>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct CellSnapshot {
     pub(crate) ch: char,
-    pub(crate) zerowidth: Vec<char>,
     pub(crate) fg: gpui::Hsla,
-    pub(crate) bg: Option<gpui::Hsla>,
-    pub(crate) link: Option<String>,
-    pub(crate) bold: bool,
-    pub(crate) italic: bool,
-    pub(crate) underline: bool,
-    pub(crate) undercurl: bool,
-    pub(crate) strikethrough: bool,
+    bg: gpui::Hsla,
+    extra: Option<Arc<CellExtra>>,
     pub(crate) width_cols: u8,
-    pub(crate) spans_next_col: bool,
-    pub(crate) expands_layout: bool,
+    flags: u8,
 }
 
 impl Default for CellSnapshot {
     fn default() -> Self {
         Self {
             ch: ' ',
-            zerowidth: Vec::new(),
             fg: gpui::Hsla::default(),
-            bg: None,
-            link: None,
-            bold: false,
-            italic: false,
-            underline: false,
-            undercurl: false,
-            strikethrough: false,
+            bg: gpui::Hsla::default(),
+            extra: None,
             width_cols: 1,
-            spans_next_col: false,
-            expands_layout: false,
+            flags: 0,
         }
     }
 }
 
+macro_rules! cell_flag_getters {
+    ($($(#[$meta:meta])* $name:ident => $flag:expr),+ $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub(crate) fn $name(&self) -> bool {
+                self.flags & $flag != 0
+            }
+        )+
+    };
+}
+
 impl CellSnapshot {
+    cell_flag_getters!(
+        #[cfg(test)] bold => FLAG_BOLD,
+        #[cfg(test)] italic => FLAG_ITALIC,
+        #[cfg(test)] underline => FLAG_UNDERLINE,
+        #[cfg(test)] undercurl => FLAG_UNDERCURL,
+        #[cfg(test)] strikethrough => FLAG_STRIKETHROUGH,
+        spans_next_col => FLAG_SPANS_NEXT_COL,
+        expands_layout => FLAG_EXPANDS_LAYOUT,
+    );
+
+    #[inline]
+    pub(crate) fn style_flags(&self) -> u8 {
+        self.flags & STYLE_FLAGS_MASK
+    }
+
+    #[inline]
+    pub(crate) fn bg(&self) -> Option<gpui::Hsla> {
+        (self.flags & FLAG_HAS_BG != 0).then_some(self.bg)
+    }
+
+    #[inline]
+    pub(crate) fn zerowidth(&self) -> &[char] {
+        self.extra
+            .as_deref()
+            .map(|extra| extra.zerowidth.as_ref())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn link(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.link.as_deref())
+    }
+
+    pub(crate) fn set_link_if_none(&mut self, uri: &Arc<str>) -> bool {
+        if self.link().is_some() {
+            return false;
+        }
+        let extra = Arc::make_mut(
+            self.extra
+                .get_or_insert_with(|| Arc::new(CellExtra::default())),
+        );
+        extra.link = Some(Arc::clone(uri));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_char(ch: char) -> Self {
+        Self {
+            ch,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_zerowidth(mut self, zerowidth: Vec<char>) -> Self {
+        if !zerowidth.is_empty() {
+            let extra = Arc::make_mut(
+                self.extra
+                    .get_or_insert_with(|| Arc::new(CellExtra::default())),
+            );
+            extra.zerowidth = zerowidth.into_boxed_slice();
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wide(mut self) -> Self {
+        self.width_cols = 2;
+        self.flags |= FLAG_SPANS_NEXT_COL;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forced_double(mut self) -> Self {
+        self.width_cols = 2;
+        self.flags |= FLAG_EXPANDS_LAYOUT;
+        self
+    }
+
+    #[inline]
     pub(crate) fn push_text_to(&self, text: &mut String) {
         text.push(self.ch);
-        text.extend(self.zerowidth.iter().copied());
+        if let Some(extra) = self.extra.as_deref() {
+            text.extend(extra.zerowidth.iter().copied());
+        }
     }
 
     pub(crate) fn text(&self) -> String {
+        let zw = self.zerowidth();
         let mut text = String::with_capacity(
-            self.ch.len_utf8() + self.zerowidth.iter().map(|ch| ch.len_utf8()).sum::<usize>(),
+            self.ch.len_utf8() + zw.iter().map(|ch| ch.len_utf8()).sum::<usize>(),
         );
         self.push_text_to(&mut text);
         text
     }
 
+    #[inline]
     pub(crate) fn is_blank(&self) -> bool {
-        self.ch == ' ' && self.zerowidth.is_empty()
+        self.ch == ' ' && self.zerowidth().is_empty()
+    }
+}
+
+/// 一行快照：附带单调递增的 `generation`（供渲染缓存跨帧跳过未变行），
+/// 以及预计算的 `has_links` / `has_expands_layout` 标记（让 hover 与列映射走 O(1) 快路径）。
+#[derive(Clone, Default)]
+pub(crate) struct RowSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) cells: Box<[CellSnapshot]>,
+    pub(crate) has_links: bool,
+    pub(crate) has_expands_layout: bool,
+}
+
+impl RowSnapshot {
+    pub(crate) fn from_parts(
+        generation: u64,
+        cells: Vec<CellSnapshot>,
+        has_links: bool,
+        has_expands_layout: bool,
+    ) -> Self {
+        Self {
+            generation,
+            cells: cells.into_boxed_slice(),
+            has_links,
+            has_expands_layout,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_cells(generation: u64, cells: Vec<CellSnapshot>) -> Self {
+        let has_links = cells.iter().any(|c| c.link().is_some());
+        let has_expands_layout = cells.iter().any(CellSnapshot::expands_layout);
+        Self::from_parts(generation, cells, has_links, has_expands_layout)
+    }
+}
+
+impl Deref for RowSnapshot {
+    type Target = [CellSnapshot];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cells
     }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ScreenSnapshot {
-    pub(crate) cells: Vec<Vec<CellSnapshot>>,
+    pub(crate) cells: Vec<Arc<RowSnapshot>>,
     pub(crate) cursor_row: usize,
     pub(crate) cursor_col: usize,
     pub(crate) cursor_visible: bool,
@@ -85,6 +232,7 @@ pub(crate) struct SelectionPoint {
 }
 
 /// 一行的空白填充 cell：只有前景色需要跟随主题，其余取默认。
+#[inline]
 pub(crate) fn blank_cell(default_fg: gpui::Hsla) -> CellSnapshot {
     CellSnapshot {
         fg: default_fg,
@@ -92,119 +240,176 @@ pub(crate) fn blank_cell(default_fg: gpui::Hsla) -> CellSnapshot {
     }
 }
 
-fn cell_style_flags(flags: Flags) -> (bool, bool, bool, bool, bool) {
-    (
-        flags.contains(Flags::BOLD),
-        flags.contains(Flags::ITALIC),
-        flags.intersects(Flags::ALL_UNDERLINES),
-        flags.contains(Flags::UNDERCURL),
-        flags.contains(Flags::STRIKEOUT),
-    )
+/// 网格 cell → 快照 cell 的热路径转换点（使用预计算的 [`ColorLut`]）。
+/// WIDE_CHAR_SPACER 返回 None：占位列由前一格 `width_cols` 覆盖，调用方保留空白填充。
+#[inline]
+pub(crate) fn snapshot_cell_with_lut(
+    cell: &Cell,
+    lut: &ColorLut,
+    forced_double_width_chars: &HashSet<char>,
+) -> Option<CellSnapshot> {
+    let cf = cell.flags;
+    if cf.contains(Flags::WIDE_CHAR_SPACER) {
+        return None;
+    }
+
+    // 90%+ 的屏幕格子是默认空白格：跳过颜色解析、HashSet 查询与 extra 检查。
+    if cell.c == ' '
+        && cf.is_empty()
+        && cell.fg == AnsiColor::Named(NamedColor::Foreground)
+        && cell.bg == AnsiColor::Named(NamedColor::Background)
+        && cell.extra.is_none()
+        && (forced_double_width_chars.is_empty() || !forced_double_width_chars.contains(&' '))
+    {
+        return Some(blank_cell(lut.default_fg()));
+    }
+
+    // INVERSE 交换的是解析后的颜色（DSP-7）：BOLD/DIM 变体先施加到前景再交换到背景。
+    let resolved_fg = lut.resolve(cell.fg, cf, true);
+    let (fg, bg) = if cf.contains(Flags::INVERSE) {
+        (
+            lut.resolve(cell.bg, Flags::empty(), false),
+            Some(resolved_fg),
+        )
+    } else {
+        (resolved_fg, lut.resolve_bg(cell.bg))
+    };
+
+    let hidden = cf.contains(Flags::HIDDEN);
+    let ch = if hidden { ' ' } else { cell.c };
+    let zw = if hidden {
+        &[]
+    } else {
+        cell.zerowidth().unwrap_or(&[])
+    };
+    let hyperlink = cell.hyperlink();
+    let extra = if zw.is_empty() && hyperlink.is_none() {
+        None
+    } else {
+        Some(Arc::new(CellExtra {
+            zerowidth: zw.into(),
+            link: hyperlink.as_ref().map(|link| Arc::<str>::from(link.uri())),
+        }))
+    };
+
+    let spans = cf.contains(Flags::WIDE_CHAR);
+    let expands =
+        !spans && !forced_double_width_chars.is_empty() && forced_double_width_chars.contains(&ch);
+    let mut flags = (u8::from(cf.contains(Flags::BOLD)) * FLAG_BOLD)
+        | (u8::from(cf.contains(Flags::ITALIC)) * FLAG_ITALIC)
+        | (u8::from(cf.intersects(Flags::ALL_UNDERLINES)) * FLAG_UNDERLINE)
+        | (u8::from(cf.contains(Flags::UNDERCURL)) * FLAG_UNDERCURL)
+        | (u8::from(cf.contains(Flags::STRIKEOUT)) * FLAG_STRIKETHROUGH)
+        | (u8::from(spans) * FLAG_SPANS_NEXT_COL)
+        | (u8::from(expands) * FLAG_EXPANDS_LAYOUT);
+    let bg_color = match bg {
+        Some(color) => {
+            flags |= FLAG_HAS_BG;
+            color
+        }
+        None => gpui::Hsla::default(),
+    };
+
+    Some(CellSnapshot {
+        ch,
+        fg,
+        bg: bg_color,
+        extra,
+        width_cols: if spans || expands { 2 } else { 1 },
+        flags,
+    })
 }
 
-/// 网格 cell → 快照 cell 的唯一转换点。
-///
-/// WIDE_CHAR_SPACER 返回 None：占位列不携带内容，由前一格的 `width_cols` 覆盖，
-/// 调用方应保留该列的空白填充。
+#[cfg(test)]
 pub(crate) fn snapshot_cell(
     cell: &Cell,
     colors: &Colors,
     forced_double_width_chars: &HashSet<char>,
 ) -> Option<CellSnapshot> {
-    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-        return None;
-    }
-
-    // INVERSE 交换的是**解析后**的颜色（DSP-7）：BOLD/DIM 变体属于"文本色"，
-    // 要先施加到前景上、再随交换搬到背景去。此前先交换原始 AnsiColor 再解析，
-    // 亮/暗变体被错误地施加到原背景色上——`\e[1;7;31m` 的反色块应为亮红背景，
-    // 实际渲染成普通红。
-    let resolved_fg = ansi_to_hsla(cell.fg, colors, cell.flags, true);
-    let (fg, bg) = if cell.flags.contains(Flags::INVERSE) {
-        (
-            ansi_to_hsla(cell.bg, colors, Flags::empty(), false),
-            Some(resolved_fg),
-        )
-    } else {
-        (resolved_fg, ansi_bg_to_hsla(cell.bg, colors))
-    };
-
-    let ch = if cell.flags.contains(Flags::HIDDEN) {
-        ' '
-    } else {
-        cell.c
-    };
-    let zerowidth = if cell.flags.contains(Flags::HIDDEN) {
-        Vec::new()
-    } else {
-        cell.zerowidth().unwrap_or(&[]).to_vec()
-    };
-    let spans_next_col = cell.flags.contains(Flags::WIDE_CHAR);
-    let expands_layout = !spans_next_col && forced_double_width_chars.contains(&ch);
-    let width_cols = if spans_next_col || expands_layout {
-        2
-    } else {
-        1
-    };
-    let (bold, italic, underline, undercurl, strikethrough) = cell_style_flags(cell.flags);
-
-    Some(CellSnapshot {
-        ch,
-        zerowidth,
-        fg,
-        bg,
-        link: cell.hyperlink().map(|link| link.uri().to_string()),
-        bold,
-        italic,
-        underline,
-        undercurl,
-        strikethrough,
-        width_cols,
-        spans_next_col,
-        expands_layout,
-    })
+    let mut lut = ColorLut::default();
+    lut.sync(colors);
+    snapshot_cell_with_lut(cell, &lut, forced_double_width_chars)
 }
 
 /// 这个 cell 在网格里占几个逻辑列（宽字符为 2，其余为 1）。
 ///
 /// 注意 `expands_layout`（强制双宽渲染）**不占**额外逻辑列——它只在视觉上加宽，
 /// 网格坐标不变；视觉偏移由 [`visual_extra_cols_before`] 单独计算。
+#[inline]
 pub(crate) fn cell_advance_cols(cell: &CellSnapshot) -> usize {
-    if cell.spans_next_col {
+    if cell.spans_next_col() {
         usize::from(cell.width_cols.max(1))
     } else {
         1
     }
 }
 
+/// 遍历一行中所有非占位 cell，同时推进视觉列坐标 `x_cols`。
+pub(crate) struct VisualCellsIter<'a> {
+    row: &'a [CellSnapshot],
+    col: usize,
+    extra_visual_cols: f32,
+}
+
+impl<'a> Iterator for VisualCellsIter<'a> {
+    type Item = (usize, f32, &'a CellSnapshot);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let cell = self.row.get(self.col)?;
+        let col = self.col;
+        let x_cols = col as f32 + self.extra_visual_cols;
+        self.col = col.saturating_add(cell_advance_cols(cell));
+        if cell.expands_layout() && cell.width_cols > 1 {
+            self.extra_visual_cols += f32::from(cell.width_cols - 1);
+        }
+        Some((col, x_cols, cell))
+    }
+}
+
+#[inline]
+pub(crate) fn iter_visual_cells(row: &[CellSnapshot]) -> VisualCellsIter<'_> {
+    VisualCellsIter {
+        row,
+        col: 0,
+        extra_visual_cols: 0.0,
+    }
+}
+
 /// 提取整行文本，跳过宽字符的占位列。
 pub(crate) fn row_text_without_wide_spacers(cells: &[CellSnapshot]) -> String {
-    let mut text = String::new();
+    let mut text = String::with_capacity(cells.len());
+    push_row_text_without_wide_spacers(cells, &mut text);
+    text
+}
+
+pub(crate) fn push_row_text_without_wide_spacers(cells: &[CellSnapshot], text: &mut String) {
     let mut col = 0usize;
     while col < cells.len() {
         let cell = &cells[col];
-        cell.push_text_to(&mut text);
+        cell.push_text_to(text);
         col = col.saturating_add(cell_advance_cols(cell));
     }
-    text
 }
 
 /// 逻辑列 `logical_col` 之前累计的视觉额外列数（由 `expands_layout` 的强制双宽产生）。
 /// 渲染与鼠标坐标换算必须用同一份实现，否则 hover 与点击会指向不同的 cell。
+pub(crate) fn visual_extra_cols_before_row(row: &RowSnapshot, logical_col: usize) -> f32 {
+    if !row.has_expands_layout {
+        return 0.0;
+    }
+    visual_extra_cols_before(&row.cells, logical_col)
+}
+
 pub(crate) fn visual_extra_cols_before(row: &[CellSnapshot], logical_col: usize) -> f32 {
-    let mut covered_until_col = 0usize;
     let mut extra_cols = 0f32;
-    for (col_index, cell) in row.iter().enumerate() {
+    for (col_index, _, cell) in iter_visual_cells(row) {
         if col_index >= logical_col {
             break;
         }
-        if col_index < covered_until_col {
-            continue;
-        }
-        if cell.expands_layout && cell.width_cols > 1 {
+        if cell.expands_layout() && cell.width_cols > 1 {
             extra_cols += f32::from(cell.width_cols - 1);
         }
-        covered_until_col = col_index.saturating_add(cell_advance_cols(cell));
     }
     extra_cols
 }
@@ -214,27 +419,27 @@ pub(crate) fn visual_extra_cols_before(row: &[CellSnapshot], logical_col: usize)
 /// 渲染把 cell 画在 `col_index + extra_visual_cols` 的视觉位置；鼠标命中必须走
 /// 同一套换算，否则 `--double-width-chars` 下 hover 高亮（走渲染语义，正确）与
 /// 点击命中（此前是纯线性除法）会指向不同的 cell（DSP-4）。
+pub(crate) fn logical_col_for_visual_col_row(row: &RowSnapshot, visual_col: f32) -> usize {
+    if !row.has_expands_layout {
+        if row.cells.is_empty() {
+            return 0;
+        }
+        let col = (visual_col.max(0.0).floor() as usize).min(row.cells.len() - 1);
+        return normalize_selection_col(&row.cells, col);
+    }
+    logical_col_for_visual_col(&row.cells, visual_col)
+}
+
 pub(crate) fn logical_col_for_visual_col(row: &[CellSnapshot], visual_col: f32) -> usize {
     let visual_col = visual_col.max(0.0);
-    let mut covered_until_col = 0usize;
-    let mut extra_visual_cols = 0f32;
     let mut last_content_col = 0usize;
 
-    for (col_index, cell) in row.iter().enumerate() {
-        if col_index < covered_until_col {
-            continue;
-        }
-        let x_cols = col_index as f32 + extra_visual_cols;
+    for (col_index, x_cols, cell) in iter_visual_cells(row) {
         let visual_width = f32::from(cell.width_cols.max(1));
         if visual_col < x_cols + visual_width {
             return col_index;
         }
-
         last_content_col = col_index;
-        covered_until_col = col_index.saturating_add(cell_advance_cols(cell));
-        if cell.expands_layout && cell.width_cols > 1 {
-            extra_visual_cols += f32::from(cell.width_cols - 1);
-        }
     }
 
     last_content_col
@@ -271,81 +476,80 @@ pub(crate) fn normalize_selection_col(cells: &[CellSnapshot], col: usize) -> usi
     normalized
 }
 
+#[cfg(test)]
 pub(crate) fn selection_contains_cell(
     start: SelectionPoint,
     end: SelectionPoint,
     row: usize,
     col: usize,
 ) -> bool {
-    if row < start.row || row > end.row {
-        return false;
-    }
+    ((start.row, start.col)..=(end.row, end.col)).contains(&(row, col))
+}
 
-    if start.row == end.row {
-        return row == start.row && col >= start.col && col <= end.col;
+/// 返回某一行内与选区相交的闭区间 `[start_col, end_col]`（若不相交则返回 `None`）。
+#[inline]
+pub(crate) fn selection_row_col_range(
+    start: SelectionPoint,
+    end: SelectionPoint,
+    row: usize,
+    row_len: usize,
+) -> Option<(usize, usize)> {
+    if row < start.row || row > end.row || row_len == 0 {
+        return None;
     }
+    let last_col = row_len - 1;
+    let col_start = if row == start.row { start.col } else { 0 };
+    let col_end = if row == end.row {
+        end.col.min(last_col)
+    } else {
+        last_col
+    };
+    (col_start <= col_end).then_some((col_start, col_end))
+}
 
-    if row == start.row {
-        return col >= start.col;
+pub(crate) trait CellRow {
+    fn as_cells(&self) -> &[CellSnapshot];
+}
+
+impl CellRow for Vec<CellSnapshot> {
+    fn as_cells(&self) -> &[CellSnapshot] {
+        self
     }
+}
 
-    if row == end.row {
-        return col <= end.col;
+impl CellRow for Arc<RowSnapshot> {
+    fn as_cells(&self) -> &[CellSnapshot] {
+        &self.cells
     }
-
-    true
 }
 
 /// 提取选区文本：跳过宽字符占位列、行尾去空白、行间以 `\n` 连接。
-pub(crate) fn extract_selection_text(
-    lines: &[Vec<CellSnapshot>],
+pub(crate) fn extract_selection_text<R: CellRow>(
+    lines: &[R],
     start: SelectionPoint,
     end: SelectionPoint,
 ) -> String {
     let mut out = Vec::new();
-
     for row in start.row..=end.row {
-        let Some(cells) = lines.get(row) else {
+        let Some(row_ref) = lines.get(row) else {
             break;
         };
-        if cells.is_empty() {
+        let cells = row_ref.as_cells();
+        let Some((col_start, col_end)) = selection_row_col_range(start, end, row, cells.len())
+        else {
             out.push(String::new());
             continue;
-        }
-
-        let line_start = if row == start.row {
-            normalize_selection_col(cells, start.col)
-        } else {
-            0
         };
-        let line_end = if row == end.row {
-            normalize_selection_col(cells, end.col)
-        } else {
-            cells.len().saturating_sub(1)
-        };
-        if line_start >= cells.len() {
+        let line_start = normalize_selection_col(cells, col_start);
+        let line_end = normalize_selection_col(cells, col_end).min(cells.len() - 1);
+        if line_start > line_end {
             out.push(String::new());
             continue;
         }
-
-        let clamped_end = line_end.min(cells.len().saturating_sub(1));
-        if line_start > clamped_end {
-            out.push(String::new());
-            continue;
-        }
-
-        let mut text = String::new();
-        let mut col = line_start;
-        while col <= clamped_end {
-            let cell = &cells[col];
-            cell.push_text_to(&mut text);
-            col = col.saturating_add(cell_advance_cols(cell));
-        }
-        let trimmed_len = text.trim_end().len();
-        text.truncate(trimmed_len);
+        let mut text = row_text_without_wide_spacers(&cells[line_start..=line_end]);
+        text.truncate(text.trim_end().len());
         out.push(text);
     }
-
     out.join("\n")
 }
 
@@ -361,12 +565,7 @@ mod tests {
     }
 
     fn wide(ch: char) -> CellSnapshot {
-        CellSnapshot {
-            ch,
-            width_cols: 2,
-            spans_next_col: true,
-            ..Default::default()
-        }
+        narrow(ch).with_wide()
     }
 
     fn spacer() -> CellSnapshot {
@@ -374,26 +573,28 @@ mod tests {
     }
 
     fn forced_double(ch: char) -> CellSnapshot {
-        CellSnapshot {
-            ch,
-            width_cols: 2,
-            spans_next_col: false,
-            expands_layout: true,
-            ..Default::default()
-        }
+        narrow(ch).with_forced_double()
     }
 
     #[test]
     fn cell_style_flags_preserve_terminal_text_styles() {
-        let (bold, italic, underline, undercurl, strikethrough) = cell_style_flags(
-            Flags::BOLD | Flags::ITALIC | Flags::UNDERLINE | Flags::UNDERCURL | Flags::STRIKEOUT,
+        let raw = Cell {
+            c: 'a',
+            flags: Flags::BOLD
+                | Flags::ITALIC
+                | Flags::UNDERLINE
+                | Flags::UNDERCURL
+                | Flags::STRIKEOUT,
+            ..Cell::default()
+        };
+        let cell = snapshot_cell(&raw, &Colors::default(), &HashSet::new()).expect("content cell");
+        assert!(
+            cell.bold()
+                && cell.italic()
+                && cell.underline()
+                && cell.undercurl()
+                && cell.strikethrough()
         );
-
-        assert!(bold);
-        assert!(italic);
-        assert!(underline);
-        assert!(undercurl);
-        assert!(strikethrough);
     }
 
     #[test]
@@ -416,8 +617,7 @@ mod tests {
 
     #[test]
     fn row_text_keeps_zerowidth_attached_to_base_char() {
-        let mut cell = narrow('e');
-        cell.zerowidth = vec!['\u{301}'];
+        let cell = narrow('e').with_zerowidth(vec!['\u{301}']);
         let row = vec![cell, narrow('x')];
         assert_eq!(row_text_without_wide_spacers(&row), "e\u{301}x");
     }
@@ -498,8 +698,7 @@ mod tests {
 
     #[test]
     fn extract_selection_text_preserves_cell_zerowidth_sequence() {
-        let mut flag = wide('\u{1F1E8}');
-        flag.zerowidth = vec!['\u{1F1F3}'];
+        let flag = wide('\u{1F1E8}').with_zerowidth(vec!['\u{1F1F3}']);
         let lines = vec![vec![flag, spacer(), narrow('!')]];
         let start = SelectionPoint { row: 0, col: 0 };
         let end = SelectionPoint { row: 0, col: 2 };
@@ -528,6 +727,11 @@ mod tests {
         assert!(selection_contains_cell(start, end, 2, 0));
         assert!(selection_contains_cell(start, end, 3, 1));
         assert!(!selection_contains_cell(start, end, 3, 2));
+        assert_eq!(selection_row_col_range(start, end, 0, 10), None);
+        assert_eq!(selection_row_col_range(start, end, 1, 10), Some((2, 9)));
+        assert_eq!(selection_row_col_range(start, end, 2, 10), Some((0, 9)));
+        assert_eq!(selection_row_col_range(start, end, 3, 10), Some((0, 1)));
+        assert_eq!(selection_row_col_range(start, end, 1, 2), None);
     }
 
     #[test]
@@ -545,8 +749,8 @@ mod tests {
         let snap = snapshot_cell(&wide_cell, &colors, &forced).expect("wide char is content");
         assert_eq!(snap.ch, '中');
         assert_eq!(snap.width_cols, 2);
-        assert!(snap.spans_next_col);
-        assert!(!snap.expands_layout);
+        assert!(snap.spans_next_col());
+        assert!(!snap.expands_layout());
 
         let spacer_cell = Cell {
             flags: Flags::WIDE_CHAR_SPACER,
@@ -570,7 +774,7 @@ mod tests {
         };
         let snap = snapshot_cell(&hidden, &colors, &forced).expect("hidden cell keeps its slot");
         assert_eq!(snap.ch, ' ');
-        assert!(snap.zerowidth.is_empty());
+        assert!(snap.zerowidth().is_empty());
 
         let inverse = Cell {
             c: 'y',
@@ -580,9 +784,10 @@ mod tests {
             ..Cell::default()
         };
         let snap = snapshot_cell(&inverse, &colors, &forced).expect("inverse cell is content");
+        use crate::color::ansi_to_hsla;
         // INVERSE 交换后：原背景成为前景、红色成为背景。
         assert_eq!(
-            snap.bg,
+            snap.bg(),
             Some(ansi_to_hsla(
                 AnsiColor::Named(NamedColor::Red),
                 &colors,
@@ -596,6 +801,7 @@ mod tests {
     /// `\e[1;7;31m` 的反色块是**亮红**背景，不是普通红。
     #[test]
     fn inverse_swaps_resolved_colors_after_bold_variant() {
+        use crate::color::ansi_to_hsla;
         use alacritty_terminal::term::cell::Cell;
         use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor};
 
@@ -623,8 +829,8 @@ mod tests {
             Flags::empty(),
             true,
         );
-        assert_eq!(snap.bg, Some(bright_red));
-        assert_ne!(snap.bg, Some(plain_red));
+        assert_eq!(snap.bg(), Some(bright_red));
+        assert_ne!(snap.bg(), Some(plain_red));
         // 前景拿到的是解析后的默认背景色，不带任何变体。
         assert_eq!(
             snap.fg,
@@ -650,8 +856,8 @@ mod tests {
             ..Cell::default()
         };
         let snap = snapshot_cell(&cell, &colors, &forced).expect("content cell");
-        assert!(snap.expands_layout);
-        assert!(!snap.spans_next_col);
+        assert!(snap.expands_layout());
+        assert!(!snap.spans_next_col());
         assert_eq!(snap.width_cols, 2);
         assert_eq!(cell_advance_cols(&snap), 1);
     }

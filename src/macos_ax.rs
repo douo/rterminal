@@ -8,7 +8,7 @@ use objc::{msg_send, sel, sel_impl};
 #[cfg(target_os = "macos")]
 use raw_window_handle::RawWindowHandle;
 #[cfg(target_os = "macos")]
-use std::{ffi::CStr, os::raw::c_char};
+use std::{borrow::Cow, ffi::CStr, os::raw::c_char};
 
 use gpui::Window;
 
@@ -27,8 +27,17 @@ pub(crate) struct NativeAxSyncResult {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-fn autoreleased_nsstring(value: &str) -> id {
+pub(crate) fn appkit_ns_view(window: &Window) -> Option<id> {
+    let window_handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = window_handle.as_raw() else {
+        return None;
+    };
+    let ns_view = handle.ns_view.as_ptr() as id;
+    (ns_view != nil).then_some(ns_view)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn autoreleased_nsstring(value: &str) -> id {
     unsafe {
         let string = NSString::alloc(nil).init_str(value);
         msg_send![string, autorelease]
@@ -36,53 +45,58 @@ fn autoreleased_nsstring(value: &str) -> id {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-fn nsstring_to_rust(value: id) -> Option<String> {
+unsafe fn nsstring_as_cow<'a>(value: id) -> Cow<'a, str> {
     if value == nil {
-        return None;
+        return Cow::Borrowed("");
     }
-    unsafe {
-        let utf8: *const c_char = msg_send![value, UTF8String];
-        if utf8.is_null() {
-            return None;
-        }
-        Some(CStr::from_ptr(utf8).to_string_lossy().into_owned())
+    let utf8: *const c_char = unsafe { msg_send![value, UTF8String] };
+    if utf8.is_null() {
+        return Cow::Borrowed("");
     }
+    unsafe { CStr::from_ptr(utf8) }.to_string_lossy()
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
 pub(crate) fn sync_native_ax_input_view(
     window: &Window,
+    initialized_view: &mut Option<usize>,
     input_line: &str,
     cursor_utf16: usize,
     last_published_line: &str,
     last_published_cursor_utf16: usize,
     allow_ax_override: bool,
 ) -> NativeAxSyncResult {
-    let window_handle = match raw_window_handle::HasWindowHandle::window_handle(window) {
-        Ok(handle) => handle,
-        Err(_) => return NativeAxSyncResult::default(),
-    };
-    let RawWindowHandle::AppKit(handle) = window_handle.as_raw() else {
+    let Some(ns_view) = appkit_ns_view(window) else {
         return NativeAxSyncResult::default();
     };
-    let ns_view = handle.ns_view.as_ptr() as id;
     let mut result = NativeAxSyncResult::default();
 
     unsafe {
         // Keep the focused native view itself text-readable for tools like voice-correct,
         // which query AXFocusedUIElement -> AXValue/AXSelectedTextRange.
-        let text_role = autoreleased_nsstring("AXTextField");
-        let text_label = autoreleased_nsstring("Terminal Input Line");
-        let identifier = autoreleased_nsstring("agent-terminal-input-line");
+        // 4 个静态 AX 属性只对该 ns_view 初始化一次，避免每 100ms 反复分配 NSString 并触发 AppKit 通知。
+        let view_addr = ns_view as usize;
+        if *initialized_view != Some(view_addr) {
+            let text_role = autoreleased_nsstring("AXTextField");
+            let text_label = autoreleased_nsstring("Terminal Input Line");
+            let identifier = autoreleased_nsstring("agent-terminal-input-line");
+            let _: () = msg_send![ns_view, setAccessibilityElement: YES];
+            let _: () = msg_send![ns_view, setAccessibilityRole: text_role];
+            let _: () = msg_send![ns_view, setAccessibilityLabel: text_label];
+            let _: () = msg_send![ns_view, setAccessibilityIdentifier: identifier];
+            *initialized_view = Some(view_addr);
+        }
 
         let current_value: id = msg_send![ns_view, accessibilityValue];
-        let current_text = nsstring_to_rust(current_value).unwrap_or_default();
+        let current_text = nsstring_as_cow(current_value);
         let current_range: NSRange = msg_send![ns_view, accessibilitySelectedTextRange];
         let current_cursor_utf16 =
             (current_range.location as usize).saturating_add(current_range.length as usize);
-        let current_cursor_utf16 = current_cursor_utf16.min(current_text.encode_utf16().count());
+        let current_cursor_utf16 = if current_text.as_ref() == input_line {
+            current_cursor_utf16.min(input_line.encode_utf16().count())
+        } else {
+            current_cursor_utf16.min(current_text.encode_utf16().count())
+        };
 
         let accepting_ax_override = allow_ax_override
             && should_accept_ax_override(
@@ -103,15 +117,11 @@ pub(crate) fn sync_native_ax_input_view(
 
         if accepting_ax_override {
             result.override_from_ax = Some(NativeAxInputState {
-                text: current_text,
+                text: current_text.into_owned(),
                 cursor_utf16: current_cursor_utf16,
             });
         }
 
-        let _: () = msg_send![ns_view, setAccessibilityElement: YES];
-        let _: () = msg_send![ns_view, setAccessibilityRole: text_role];
-        let _: () = msg_send![ns_view, setAccessibilityLabel: text_label];
-        let _: () = msg_send![ns_view, setAccessibilityIdentifier: identifier];
         if publishing_model {
             let value = autoreleased_nsstring(input_line);
             let cursor_range = NSRange {
@@ -130,6 +140,7 @@ pub(crate) fn sync_native_ax_input_view(
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn sync_native_ax_input_view(
     _window: &Window,
+    _initialized_view: &mut Option<usize>,
     _input_line: &str,
     _cursor_utf16: usize,
     _last_published_line: &str,

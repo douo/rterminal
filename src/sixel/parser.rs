@@ -24,31 +24,43 @@ pub(crate) struct SixelStreamParser {
 impl Default for SixelStreamParser {
     fn default() -> Self {
         Self {
-            state: SixelStreamState::default(),
+            state: SixelStreamState::Ground,
             max_dcs_bytes: MAX_DCS_BYTES,
         }
     }
 }
 
 /// CAN / SUB：ECMA-48 规定它们中止当前控制序列。
+#[inline]
 fn aborts_control_sequence(byte: u8) -> bool {
     byte == 0x18 || byte == 0x1a
 }
 
-/// 放弃这段 DCS：把已吃进来的原始字节按原顺序交回下游，回到 Ground。
-///
-/// 追加到 `output`（而不是单独 push 一个 action）是为了保持字节顺序——`output`
-/// 就是普通文本的累积缓冲，之后会作为一个 `Bytes` action 被吐出去。
-fn abandon_dcs(raw: &[u8], output: &mut Vec<u8>) -> SixelStreamState {
-    output.extend_from_slice(raw);
-    SixelStreamState::Ground
-}
-
-pub(crate) enum SixelStreamAction {
-    Bytes(Vec<u8>),
+pub(crate) enum SixelStreamActionRef<'a> {
+    Bytes(&'a [u8]),
     Sixel(Vec<u8>),
     TmuxPassthrough { payload: Vec<u8>, raw: Vec<u8> },
     UnknownDcs(Vec<u8>),
+}
+
+#[cfg(test)]
+pub(crate) enum SixelStreamAction {
+    Bytes(Vec<u8>),
+    Sixel(Vec<u8>),
+    TmuxPassthrough { payload: Vec<u8> },
+    UnknownDcs(Vec<u8>),
+}
+
+struct DcsData {
+    action: u8,
+    raw: Vec<u8>,
+    payload: Vec<u8>,
+    pending_escape: bool,
+    /// 还差几个 UTF-8 连续字节没读完。裸 0x9c（C1 ST）只有在**不是**连续字节
+    /// 时才是终止符（DSP-12）：SIXEL 载荷是纯 ASCII 不受影响，但含 UTF-8 的
+    /// 未知 DCS / tmux passthrough 里，多字节字符的第二字节完全可能是 0x9c
+    ///（如 U+011C 'Ĝ' = C4 9C），按终止符处理会把序列拦腰截断。
+    utf8_continuations: u8,
 }
 
 #[derive(Default)]
@@ -56,23 +68,12 @@ enum SixelStreamState {
     #[default]
     Ground,
     Escape,
-    DcsEntry {
-        raw: Vec<u8>,
-    },
-    DcsData {
-        action: u8,
-        raw: Vec<u8>,
-        payload: Vec<u8>,
-        pending_escape: bool,
-        /// 还差几个 UTF-8 连续字节没读完。裸 0x9c（C1 ST）只有在**不是**连续字节
-        /// 时才是终止符（DSP-12）：SIXEL 载荷是纯 ASCII 不受影响，但含 UTF-8 的
-        /// 未知 DCS / tmux passthrough 里，多字节字符的第二字节完全可能是 0x9c
-        ///（如 U+011C 'Ĝ' = C4 9C），按终止符处理会把序列拦腰截断。
-        utf8_continuations: u8,
-    },
+    DcsEntry(Vec<u8>),
+    DcsData(Box<DcsData>),
 }
 
 /// 该字节作为 UTF-8 首字节时后面跟几个连续字节（非首字节返回 0）。
+#[inline]
 fn utf8_continuation_len(byte: u8) -> u8 {
     match byte {
         0xc2..=0xdf => 1,
@@ -82,160 +83,214 @@ fn utf8_continuation_len(byte: u8) -> u8 {
     }
 }
 
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    unsafe extern "C" {
+        fn memchr(
+            s: *const std::ffi::c_void,
+            c: std::ffi::c_int,
+            n: usize,
+        ) -> *const std::ffi::c_void;
+    }
+    let ptr = unsafe { memchr(haystack.as_ptr().cast(), i32::from(needle), haystack.len()) };
+    (!ptr.is_null()).then(|| ptr as usize - haystack.as_ptr() as usize)
+}
+
 impl SixelStreamParser {
-    pub(crate) fn advance(&mut self, bytes: &[u8]) -> Vec<SixelStreamAction> {
-        let mut actions = Vec::new();
-        let mut output = Vec::new();
-
-        for byte in bytes.iter().copied() {
-            self.advance_byte(byte, &mut output, &mut actions);
+    fn take_dcs_data(&mut self) -> Box<DcsData> {
+        match std::mem::take(&mut self.state) {
+            SixelStreamState::DcsData(data) => data,
+            _ => unreachable!(),
         }
-
-        if !output.is_empty() {
-            actions.push(SixelStreamAction::Bytes(output));
-        }
-        actions
     }
 
-    fn advance_byte(
+    /// 零拷贝切片分发：在 `Ground` 态用 `memchr` 直接扫描 DCS 起始符 `ESC P`，
+    /// 对普通文本与海量 CSI/OSC 彩色输出整块零拷贝透传，吞吐接近内存带宽。
+    pub(crate) fn advance_with(
         &mut self,
-        byte: u8,
-        output: &mut Vec<u8>,
-        actions: &mut Vec<SixelStreamAction>,
+        bytes: &[u8],
+        mut emit: impl FnMut(SixelStreamActionRef<'_>),
     ) {
-        let state = std::mem::take(&mut self.state);
-        self.state = match state {
-            SixelStreamState::Ground => {
-                if byte == 0x1b {
-                    SixelStreamState::Escape
-                } else {
-                    output.push(byte);
-                    SixelStreamState::Ground
-                }
-            }
-            SixelStreamState::Escape => match byte {
-                b'P' => SixelStreamState::DcsEntry {
-                    raw: vec![0x1b, b'P'],
-                },
-                0x1b => {
-                    output.push(0x1b);
-                    SixelStreamState::Escape
-                }
-                _ => {
-                    output.push(0x1b);
-                    output.push(byte);
-                    SixelStreamState::Ground
-                }
-            },
-            SixelStreamState::DcsEntry { mut raw } => {
-                raw.push(byte);
-                if aborts_control_sequence(byte) || raw.len() > self.max_dcs_bytes {
-                    abandon_dcs(&raw, output)
-                } else if (0x40..=0x7e).contains(&byte) {
-                    SixelStreamState::DcsData {
-                        action: byte,
-                        raw,
-                        payload: Vec::new(),
-                        pending_escape: false,
-                        utf8_continuations: 0,
-                    }
-                } else {
-                    SixelStreamState::DcsEntry { raw }
-                }
-            }
-            SixelStreamState::DcsData {
-                action,
-                mut raw,
-                mut payload,
-                mut pending_escape,
-                mut utf8_continuations,
-            } => {
-                raw.push(byte);
-                let inside_utf8_char = utf8_continuations > 0;
-                if inside_utf8_char {
-                    utf8_continuations -= 1;
-                } else {
-                    utf8_continuations = utf8_continuation_len(byte);
-                }
-                if aborts_control_sequence(byte) || raw.len() > self.max_dcs_bytes {
-                    abandon_dcs(&raw, output)
-                } else if byte == 0x9c && !inside_utf8_char {
-                    self.finish_dcs(action, raw, payload, output, actions);
-                    SixelStreamState::Ground
-                } else if pending_escape {
-                    if action == b't' && byte == 0x1b {
-                        payload.push(0x1b);
-                        payload.push(byte);
-                        SixelStreamState::DcsData {
-                            action,
-                            raw,
-                            payload,
-                            pending_escape: false,
-                            utf8_continuations,
+        let mut cursor = 0usize;
+        let mut plain_start = 0usize;
+
+        while cursor < bytes.len() {
+            match &mut self.state {
+                SixelStreamState::Ground => {
+                    let mut scan = cursor + 1;
+                    let mut dcs_esc = None;
+                    while scan < bytes.len() {
+                        let Some(rel) = find_byte(&bytes[scan..], b'P') else {
+                            break;
+                        };
+                        let p_pos = scan + rel;
+                        if bytes[p_pos - 1] == 0x1b {
+                            dcs_esc = Some(p_pos - 1);
+                            break;
                         }
-                    } else if byte == b'\\' {
-                        self.finish_dcs(action, raw, payload, output, actions);
-                        SixelStreamState::Ground
+                        scan = p_pos + 1;
+                    }
+                    if let Some(esc_pos) = dcs_esc {
+                        if plain_start < esc_pos {
+                            emit(SixelStreamActionRef::Bytes(&bytes[plain_start..esc_pos]));
+                        }
+                        self.state = SixelStreamState::DcsEntry(vec![0x1b, b'P']);
+                        cursor = esc_pos + 2;
+                        plain_start = cursor;
+                    } else if bytes.last() == Some(&0x1b) {
+                        let end = bytes.len() - 1;
+                        if plain_start < end {
+                            emit(SixelStreamActionRef::Bytes(&bytes[plain_start..end]));
+                        }
+                        self.state = SixelStreamState::Escape;
+                        cursor = bytes.len();
+                        plain_start = cursor;
                     } else {
-                        payload.push(0x1b);
-                        payload.push(byte);
-                        pending_escape = byte == 0x1b;
-                        SixelStreamState::DcsData {
-                            action,
-                            raw,
-                            payload,
-                            pending_escape,
-                            utf8_continuations,
+                        cursor = bytes.len();
+                        break;
+                    }
+                }
+                SixelStreamState::Escape => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
+                    plain_start = cursor;
+                    match byte {
+                        b'P' => self.state = SixelStreamState::DcsEntry(vec![0x1b, b'P']),
+                        0x1b => emit(SixelStreamActionRef::Bytes(&[0x1b])),
+                        other => {
+                            let pair = [0x1b, other];
+                            emit(SixelStreamActionRef::Bytes(&pair));
+                            self.state = SixelStreamState::Ground;
                         }
                     }
-                } else if byte == 0x1b {
-                    pending_escape = true;
-                    SixelStreamState::DcsData {
-                        action,
-                        raw,
-                        payload,
-                        pending_escape,
-                        utf8_continuations,
+                }
+                SixelStreamState::DcsEntry(raw) => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
+                    plain_start = cursor;
+                    raw.push(byte);
+                    if aborts_control_sequence(byte) || raw.len() > self.max_dcs_bytes {
+                        let abandoned = match std::mem::take(&mut self.state) {
+                            SixelStreamState::DcsEntry(r) => r,
+                            _ => unreachable!(),
+                        };
+                        emit(SixelStreamActionRef::Bytes(&abandoned));
+                    } else if (0x40..=0x7e).contains(&byte) {
+                        let raw = match std::mem::take(&mut self.state) {
+                            SixelStreamState::DcsEntry(r) => r,
+                            _ => unreachable!(),
+                        };
+                        self.state = SixelStreamState::DcsData(Box::new(DcsData {
+                            action: byte,
+                            raw,
+                            payload: Vec::new(),
+                            pending_escape: false,
+                            utf8_continuations: 0,
+                        }));
                     }
-                } else {
-                    payload.push(byte);
-                    SixelStreamState::DcsData {
-                        action,
-                        raw,
-                        payload,
-                        pending_escape,
-                        utf8_continuations,
+                }
+                SixelStreamState::DcsData(data) => {
+                    // 批量吞入纯 ASCII 普通 DCS 载荷（例如大段 SIXEL 像素数据），避免逐字节分发。
+                    if !data.pending_escape && data.utf8_continuations == 0 {
+                        let remaining = &bytes[cursor..];
+                        let budget = self.max_dcs_bytes.saturating_sub(data.raw.len());
+                        let scan_len = remaining.len().min(budget);
+                        let run_len = remaining[..scan_len]
+                            .iter()
+                            .position(|&b| b == 0x1b || b == 0x18 || b == 0x1a || b >= 0x80)
+                            .unwrap_or(scan_len);
+                        if run_len > 0 {
+                            let slice = &remaining[..run_len];
+                            data.raw.extend_from_slice(slice);
+                            data.payload.extend_from_slice(slice);
+                            cursor += run_len;
+                            plain_start = cursor;
+                            continue;
+                        }
+                    }
+
+                    let byte = bytes[cursor];
+                    cursor += 1;
+                    plain_start = cursor;
+
+                    data.raw.push(byte);
+                    let inside_utf8_char = data.utf8_continuations > 0;
+                    if inside_utf8_char {
+                        data.utf8_continuations -= 1;
+                    } else {
+                        data.utf8_continuations = utf8_continuation_len(byte);
+                    }
+
+                    if aborts_control_sequence(byte) || data.raw.len() > self.max_dcs_bytes {
+                        let data = self.take_dcs_data();
+                        emit(SixelStreamActionRef::Bytes(&data.raw));
+                    } else if byte == 0x9c && !inside_utf8_char {
+                        let data = self.take_dcs_data();
+                        emit(finish_dcs(*data));
+                    } else if data.pending_escape {
+                        if data.action == b't' && byte == 0x1b {
+                            data.payload.extend_from_slice(&[0x1b, byte]);
+                            data.pending_escape = false;
+                        } else if byte == b'\\' {
+                            let data = self.take_dcs_data();
+                            emit(finish_dcs(*data));
+                        } else {
+                            data.payload.extend_from_slice(&[0x1b, byte]);
+                            data.pending_escape = byte == 0x1b;
+                        }
+                    } else if byte == 0x1b {
+                        data.pending_escape = true;
+                    } else {
+                        data.payload.push(byte);
                     }
                 }
             }
-        };
+        }
+
+        if matches!(self.state, SixelStreamState::Ground) && plain_start < cursor {
+            emit(SixelStreamActionRef::Bytes(&bytes[plain_start..cursor]));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(&mut self, bytes: &[u8]) -> Vec<SixelStreamAction> {
+        let mut actions = Vec::new();
+        self.advance_with(bytes, |action| match action {
+            SixelStreamActionRef::Bytes(slice) => {
+                if let Some(SixelStreamAction::Bytes(prev)) = actions.last_mut() {
+                    prev.extend_from_slice(slice);
+                } else {
+                    actions.push(SixelStreamAction::Bytes(slice.to_vec()));
+                }
+            }
+            SixelStreamActionRef::Sixel(payload) => actions.push(SixelStreamAction::Sixel(payload)),
+            SixelStreamActionRef::TmuxPassthrough { payload, .. } => {
+                actions.push(SixelStreamAction::TmuxPassthrough { payload });
+            }
+            SixelStreamActionRef::UnknownDcs(raw) => {
+                actions.push(SixelStreamAction::UnknownDcs(raw));
+            }
+        });
+        actions
     }
 
     #[cfg(test)]
     fn with_max_dcs_bytes(max_dcs_bytes: usize) -> Self {
         Self {
-            state: SixelStreamState::default(),
+            state: SixelStreamState::Ground,
             max_dcs_bytes,
         }
     }
+}
 
-    fn finish_dcs(
-        &self,
-        action: u8,
-        raw: Vec<u8>,
-        payload: Vec<u8>,
-        output: &mut Vec<u8>,
-        actions: &mut Vec<SixelStreamAction>,
-    ) {
-        if !output.is_empty() {
-            actions.push(SixelStreamAction::Bytes(std::mem::take(output)));
-        }
-
-        match action {
-            b'q' => actions.push(SixelStreamAction::Sixel(payload)),
-            b't' => actions.push(SixelStreamAction::TmuxPassthrough { payload, raw }),
-            _ => actions.push(SixelStreamAction::UnknownDcs(raw)),
-        }
+fn finish_dcs<'a>(data: DcsData) -> SixelStreamActionRef<'a> {
+    match data.action {
+        b'q' => SixelStreamActionRef::Sixel(data.payload),
+        b't' => SixelStreamActionRef::TmuxPassthrough {
+            payload: data.payload,
+            raw: data.raw,
+        },
+        _ => SixelStreamActionRef::UnknownDcs(data.raw),
     }
 }
 
@@ -376,5 +431,26 @@ mod tests {
             SixelStreamAction::Bytes(bytes) => assert_eq!(bytes, b"after"),
             _ => panic!("expected trailing text"),
         }
+    }
+
+    #[test]
+    fn sixel_stream_parser_handles_split_esc_p_and_double_esc_and_plain_p() {
+        // ESC 与 'P' 跨 chunk 切分，以及普通 'P' / 连续 ESC ESC P 边界。
+        let mut parser = SixelStreamParser::default();
+        let mut actions = parser.advance(b"PRINT \x1b[32mhi\x1b");
+        actions.extend(parser.advance(b"Pq~\x1b\\mid\x1b\x1bPq!\x1b\\tail\x1b"));
+        actions.extend(parser.advance(b"X"));
+
+        let mut plain = Vec::new();
+        let mut sixels = Vec::new();
+        for action in actions {
+            match action {
+                SixelStreamAction::Bytes(b) => plain.extend_from_slice(&b),
+                SixelStreamAction::Sixel(p) => sixels.push(p),
+                _ => panic!("unexpected action"),
+            }
+        }
+        assert_eq!(plain, b"PRINT \x1b[32mhimid\x1btail\x1bX");
+        assert_eq!(sixels, vec![b"~".to_vec(), b"!".to_vec()]);
     }
 }

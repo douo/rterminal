@@ -25,22 +25,46 @@ pub(crate) struct TerminalImage {
     /// 渲染与滚动/擦除记账都按当前屏过滤。
     pub(crate) alt_screen: bool,
     pub(crate) image: Arc<RenderImage>,
+    pixel_bytes: usize,
+}
+
+impl TerminalImage {
+    #[inline]
+    fn intersects_rows(&self, region_top: isize, region_bottom: isize) -> bool {
+        let image_bottom = self.row + self.rows as isize;
+        self.row < region_bottom && image_bottom > region_top
+    }
 }
 
 /// Owns the live set of placed images and the invariants that keep them in sync
 /// with the terminal grid.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct TerminalImages {
-    images: Vec<TerminalImage>,
+    images: Arc<Vec<TerminalImage>>,
+    total_pixel_bytes: usize,
+}
+
+impl Default for TerminalImages {
+    fn default() -> Self {
+        Self {
+            images: Arc::new(Vec::new()),
+            total_pixel_bytes: 0,
+        }
+    }
 }
 
 impl TerminalImages {
-    /// Cap on retained images, bounding memory growth. There is no full graphics
-    /// storage model yet; the oldest images are dropped past this limit.
+    /// Cap on retained images and total pixel memory, bounding memory growth.
+    /// The oldest images are dropped past either limit.
     const MAX_IMAGES: usize = 128;
+    const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty()
     }
 
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, TerminalImage> {
@@ -58,33 +82,48 @@ impl TerminalImages {
     /// reserved region rather than below the viewport.
     pub(crate) fn store<T: EventListener>(
         &mut self,
-        image: &SixelImage,
+        image: SixelImage,
         cell_width: Pixels,
         line_height: Pixels,
         alt_screen: bool,
         processor: &mut Processor<StdSyncHandler>,
         term: &mut Term<T>,
     ) -> bool {
-        let occupied_cols = sixel_occupied_cols(image.width, cell_width);
-        let occupied_rows = sixel_occupied_rows(image.height, line_height);
+        let row = image.row;
+        let col = image.col;
+        let occupied_cols = sixel_occupied_cells(image.width, cell_width);
+        let occupied_rows = sixel_occupied_cells(image.height, line_height);
+        let pixel_bytes = image.rgba.len();
         let Some(render_image) = render_image_from_sixel(image) else {
             return false;
         };
 
-        self.images.push(TerminalImage {
-            row: image.row as isize,
-            col: image.col,
+        let images = Arc::make_mut(&mut self.images);
+        images.push(TerminalImage {
+            row: row as isize,
+            col,
             cols: occupied_cols,
             rows: occupied_rows,
             alt_screen,
             image: render_image,
+            pixel_bytes,
         });
-        if self.images.len() > Self::MAX_IMAGES {
-            let remove_count = self.images.len() - Self::MAX_IMAGES;
-            self.images.drain(0..remove_count);
+        self.total_pixel_bytes = self.total_pixel_bytes.saturating_add(pixel_bytes);
+
+        let mut drop_count = 0usize;
+        while images.len() - drop_count > Self::MAX_IMAGES
+            || (images.len() - drop_count > 1 && self.total_pixel_bytes > Self::MAX_IMAGE_BYTES)
+        {
+            self.total_pixel_bytes = self
+                .total_pixel_bytes
+                .saturating_sub(images[drop_count].pixel_bytes);
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            images.drain(0..drop_count);
         }
 
-        reserve_sixel_layout(processor, term, occupied_cols, occupied_rows, image.row);
+        reserve_sixel_layout(processor, term, occupied_cols, occupied_rows, row);
         true
     }
 
@@ -99,13 +138,12 @@ impl TerminalImages {
         delta: i32,
         alt_screen: bool,
     ) {
-        scroll_images_in_region(
-            &mut self.images,
-            region_top,
-            region_bottom,
-            delta,
-            alt_screen,
-        );
+        if self.images.is_empty() {
+            return;
+        }
+        let images = Arc::make_mut(&mut self.images);
+        scroll_images_in_region(images, region_top, region_bottom, delta, alt_screen);
+        self.total_pixel_bytes = images.iter().map(|img| img.pixel_bytes).sum();
     }
 
     /// Drop images on the given screen intersecting `[region_top, region_bottom)`.
@@ -115,21 +153,26 @@ impl TerminalImages {
         region_bottom: usize,
         alt_screen: bool,
     ) {
-        erase_images_in_region(&mut self.images, region_top, region_bottom, alt_screen);
+        if self.images.is_empty() {
+            return;
+        }
+        let images = Arc::make_mut(&mut self.images);
+        erase_images_in_region(images, region_top, region_bottom, alt_screen);
+        self.total_pixel_bytes = images.iter().map(|img| img.pixel_bytes).sum();
     }
 }
 
-fn render_image_from_sixel(sixel: &SixelImage) -> Option<Arc<RenderImage>> {
+fn render_image_from_sixel(mut sixel: SixelImage) -> Option<Arc<RenderImage>> {
     if sixel.width == 0 || sixel.height == 0 || sixel.rgba.len() != sixel.width * sixel.height * 4 {
         return None;
     }
 
-    let mut bgra = sixel.rgba.clone();
-    for pixel in bgra.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    for pixel in sixel.rgba.chunks_exact_mut(4) {
+        let [r, _, b, _] = pixel else { unreachable!() };
+        std::mem::swap(r, b);
     }
 
-    let pixels = image::RgbaImage::from_raw(sixel.width as u32, sixel.height as u32, bgra)?;
+    let pixels = image::RgbaImage::from_raw(sixel.width as u32, sixel.height as u32, sixel.rgba)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
@@ -166,14 +209,9 @@ fn reserve_sixel_layout<T: EventListener>(
         .saturating_sub(cursor_row)
 }
 
-fn sixel_occupied_cols(image_width: usize, cell_width: Pixels) -> usize {
-    let cell_width = f32::from(cell_width.max(px(1.0)));
-    ((image_width as f32) / cell_width).ceil().max(1.0) as usize
-}
-
-fn sixel_occupied_rows(image_height: usize, line_height: Pixels) -> usize {
-    let line_height = f32::from(line_height.max(px(1.0)));
-    ((image_height as f32) / line_height).ceil().max(1.0) as usize
+fn sixel_occupied_cells(image_px: usize, cell_px: Pixels) -> usize {
+    let cell_px = f32::from(cell_px.max(px(1.0)));
+    ((image_px as f32) / cell_px).ceil().max(1.0) as usize
 }
 
 fn scroll_images_in_region(
@@ -190,27 +228,13 @@ fn scroll_images_in_region(
     let region_top = region_top as isize;
     let region_bottom = region_bottom as isize;
     let delta = delta as isize;
-    *images = images
-        .drain(..)
-        .filter_map(|mut image| {
-            if image.alt_screen != alt_screen {
-                return Some(image);
-            }
-            let image_bottom = image.row + image.rows as isize;
-            let intersects_region = image.row < region_bottom && image_bottom > region_top;
-            if !intersects_region {
-                return Some(image);
-            }
-
-            image.row += delta;
-            let image_bottom = image.row + image.rows as isize;
-            if image.row >= region_bottom || image_bottom <= region_top {
-                return None;
-            }
-
-            Some(image)
-        })
-        .collect();
+    images.retain_mut(|image| {
+        if image.alt_screen != alt_screen || !image.intersects_rows(region_top, region_bottom) {
+            return true;
+        }
+        image.row += delta;
+        image.intersects_rows(region_top, region_bottom)
+    });
 }
 
 fn erase_images_in_region(
@@ -226,11 +250,7 @@ fn erase_images_in_region(
     let region_top = region_top as isize;
     let region_bottom = region_bottom as isize;
     images.retain(|image| {
-        if image.alt_screen != alt_screen {
-            return true;
-        }
-        let image_bottom = image.row + image.rows as isize;
-        !(image.row < region_bottom && image_bottom > region_top)
+        image.alt_screen != alt_screen || !image.intersects_rows(region_top, region_bottom)
     });
 }
 
@@ -247,7 +267,7 @@ mod tests {
 
     use super::{
         TerminalImage, erase_images_in_region, reserve_sixel_layout, scroll_images_in_region,
-        sixel_occupied_cols, sixel_occupied_rows,
+        sixel_occupied_cells,
     };
     use crate::sixel::parser::{SixelStreamAction, SixelStreamParser};
     use crate::terminal::GridSize;
@@ -257,9 +277,17 @@ mod tests {
     struct NoopListener;
     impl EventListener for NoopListener {}
 
-    fn dummy_render_image() -> std::sync::Arc<gpui::RenderImage> {
+    fn test_image(row: isize, rows: usize, alt_screen: bool) -> TerminalImage {
         let pixels = image::RgbaImage::from_raw(1, 1, vec![0, 0, 0, 255]).unwrap();
-        std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+        TerminalImage {
+            row,
+            col: 0,
+            cols: 1,
+            rows,
+            alt_screen,
+            image: std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)])),
+            pixel_bytes: 4,
+        }
     }
 
     #[test]
@@ -285,8 +313,8 @@ mod tests {
                     reserve_sixel_layout(
                         &mut processor,
                         &mut term,
-                        sixel_occupied_cols(image.width, px(8.0)),
-                        sixel_occupied_rows(image.height, px(18.0)),
+                        sixel_occupied_cells(image.width, px(8.0)),
+                        sixel_occupied_cells(image.height, px(18.0)),
                         row,
                     );
                 }
@@ -328,89 +356,44 @@ mod tests {
             NoopListener,
         );
         let mut processor = Processor::<StdSyncHandler>::new();
-        let mut images = vec![TerminalImage {
-            row: 2,
-            col: 0,
-            cols: 1,
-            rows: 3,
-            alt_screen: false,
-            image: dummy_render_image(),
-        }];
+        let mut images = vec![test_image(2, 3, false)];
 
         processor.advance(&mut term, b"one\r\ntwo\r\nthree\r\nfour");
-        let old_history_size = term.grid().history_size();
-        processor.advance(&mut term, b"\r\nfive");
-        let new_history_size = term.grid().history_size();
-        if new_history_size > old_history_size {
-            scroll_images_in_region(
-                &mut images,
-                0,
-                usize::MAX / 2,
-                -((new_history_size - old_history_size) as i32),
-                false,
-            );
-        }
+        let mut feed_and_scroll = |images: &mut Vec<TerminalImage>, bytes: &[u8]| {
+            let before = term.grid().history_size();
+            processor.advance(&mut term, bytes);
+            let after = term.grid().history_size();
+            if after > before {
+                scroll_images_in_region(
+                    images,
+                    0,
+                    usize::MAX / 2,
+                    -((after - before) as i32),
+                    false,
+                );
+            }
+        };
 
+        feed_and_scroll(&mut images, b"\r\nfive");
         assert_eq!(images[0].row, 1);
 
-        processor.advance(&mut term, b"\r\nsix\r\nseven\r\neight");
-        let next_history_size = term.grid().history_size();
-        if next_history_size > new_history_size {
-            scroll_images_in_region(
-                &mut images,
-                0,
-                usize::MAX / 2,
-                -((next_history_size - new_history_size) as i32),
-                false,
-            );
-        }
-
+        feed_and_scroll(&mut images, b"\r\nsix\r\nseven\r\neight");
         assert_eq!(images[0].row, -2);
 
-        processor.advance(&mut term, b"\r\nnine");
-        let final_history_size = term.grid().history_size();
-        if final_history_size > next_history_size {
-            scroll_images_in_region(
-                &mut images,
-                0,
-                usize::MAX / 2,
-                -((final_history_size - next_history_size) as i32),
-                false,
-            );
-        }
-
+        feed_and_scroll(&mut images, b"\r\nnine");
         assert!(images.is_empty());
     }
 
     #[test]
     fn terminal_region_scroll_moves_intersecting_sixel_images() {
-        let mut images = vec![
-            TerminalImage {
-                row: 2,
-                col: 0,
-                cols: 1,
-                rows: 2,
-                alt_screen: false,
-                image: dummy_render_image(),
-            },
-            TerminalImage {
-                row: 5,
-                col: 0,
-                cols: 1,
-                rows: 1,
-                alt_screen: false,
-                image: dummy_render_image(),
-            },
-        ];
+        let mut images = vec![test_image(2, 2, false), test_image(5, 1, false)];
 
         scroll_images_in_region(&mut images, 1, 4, -1, false);
-
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].row, 1);
         assert_eq!(images[1].row, 5);
 
         scroll_images_in_region(&mut images, 1, 4, -3, false);
-
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].row, 5);
     }
@@ -419,24 +402,7 @@ mod tests {
     /// 不能拖动主屏图片，alt screen 的清屏也不能把主屏图片抹掉。
     #[test]
     fn scroll_and_erase_only_touch_images_on_the_same_screen() {
-        let mut images = vec![
-            TerminalImage {
-                row: 2,
-                col: 0,
-                cols: 1,
-                rows: 2,
-                alt_screen: false,
-                image: dummy_render_image(),
-            },
-            TerminalImage {
-                row: 2,
-                col: 0,
-                cols: 1,
-                rows: 2,
-                alt_screen: true,
-                image: dummy_render_image(),
-            },
-        ];
+        let mut images = vec![test_image(2, 2, false), test_image(2, 2, true)];
 
         // alt screen 内滚动：只动 alt 图片。
         scroll_images_in_region(&mut images, 0, 10, -1, true);
@@ -451,27 +417,9 @@ mod tests {
 
     #[test]
     fn terminal_erase_removes_intersecting_sixel_images() {
-        let mut images = vec![
-            TerminalImage {
-                row: 2,
-                col: 0,
-                cols: 1,
-                rows: 2,
-                alt_screen: false,
-                image: dummy_render_image(),
-            },
-            TerminalImage {
-                row: 5,
-                col: 0,
-                cols: 1,
-                rows: 1,
-                alt_screen: false,
-                image: dummy_render_image(),
-            },
-        ];
+        let mut images = vec![test_image(2, 2, false), test_image(5, 1, false)];
 
         erase_images_in_region(&mut images, 0, 4, false);
-
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].row, 5);
     }

@@ -54,22 +54,7 @@ fn classify_input_source(
     mode_id: Option<&str>,
     languages: &[String],
 ) -> InputMode {
-    let haystack = [source_id.unwrap_or_default(), mode_id.unwrap_or_default()]
-        .join(" ")
-        .to_ascii_lowercase();
-
-    if languages.iter().any(|language| {
-        let language = language.to_ascii_lowercase();
-        language.starts_with("zh")
-            || language.starts_with("ja")
-            || language.starts_with("ko")
-            || language.contains("hans")
-            || language.contains("hant")
-    }) {
-        return InputMode::Cjk;
-    }
-
-    if [
+    const CJK_NEEDLES: &[&str] = &[
         "zh",
         "hans",
         "hant",
@@ -87,109 +72,87 @@ fn classify_input_source(
         "qq",
         "wetype",
         "doubao",
-    ]
-    .iter()
-    .any(|needle| haystack.contains(needle))
-    {
+    ];
+    let has_lang = |prefixes: &[&str], contains: &[&str]| {
+        languages.iter().any(|lang| {
+            let l = lang.to_ascii_lowercase();
+            prefixes.iter().any(|p| l.starts_with(p)) || contains.iter().any(|c| l.contains(c))
+        })
+    };
+    if has_lang(&["zh", "ja", "ko"], &["hans", "hant"]) {
         return InputMode::Cjk;
     }
-
-    if languages.iter().any(|language| {
-        let language = language.to_ascii_lowercase();
-        language.starts_with("en") || language.starts_with("fr") || language.starts_with("de")
-    }) || haystack.contains("keylayout")
-        || haystack.contains("abc")
-        || haystack.contains("roman")
+    let haystack =
+        format!("{} {}", source_id.unwrap_or(""), mode_id.unwrap_or("")).to_ascii_lowercase();
+    if CJK_NEEDLES.iter().any(|n| haystack.contains(n)) {
+        return InputMode::Cjk;
+    }
+    if has_lang(&["en", "fr", "de"], &[])
+        || ["keylayout", "abc", "roman"]
+            .iter()
+            .any(|n| haystack.contains(n))
         || source_id.is_some()
         || mode_id.is_some()
     {
         return InputMode::Latin;
     }
-
     InputMode::Unknown
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{InputMode, classify_input_source};
+    use crate::macos_ax::{appkit_ns_view, autoreleased_nsstring};
     use async_channel::Sender;
-    use cocoa::{
-        base::{id, nil},
-        foundation::NSString,
-    };
+    use cocoa::base::{id, nil};
     use objc::{msg_send, sel, sel_impl};
-    use raw_window_handle::RawWindowHandle;
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
     use std::sync::Arc;
 
-    type CFArrayRef = *const c_void;
-    type CFDictionaryRef = *const c_void;
+    type CFRef = *const c_void;
     type CFIndex = isize;
-    type CFNotificationCenterRef = *const c_void;
-    type CFNotificationSuspensionBehavior = i32;
-    type CFStringRef = *const c_void;
-    type CFTypeRef = *const c_void;
-    type TISInputSourceRef = *const c_void;
-    type CFNotificationCallback = extern "C" fn(
-        center: CFNotificationCenterRef,
-        observer: *mut c_void,
-        name: CFStringRef,
-        object: *const c_void,
-        user_info: CFDictionaryRef,
-    );
+    type CFNotificationCallback = extern "C" fn(CFRef, *mut c_void, CFRef, CFRef, CFRef);
 
     const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY:
-        CFNotificationSuspensionBehavior = 4;
+    const DELIVER_IMMEDIATELY: i32 = 4;
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
-        static kTISPropertyInputModeID: CFStringRef;
-        static kTISPropertyInputSourceID: CFStringRef;
-        static kTISPropertyInputSourceLanguages: CFStringRef;
-        static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
+        static kTISPropertyInputModeID: CFRef;
+        static kTISPropertyInputSourceID: CFRef;
+        static kTISPropertyInputSourceLanguages: CFRef;
+        static kTISNotifySelectedKeyboardInputSourceChanged: CFRef;
 
-        fn TISCopyCurrentKeyboardInputSource() -> TISInputSourceRef;
-        fn TISCreateInputSourceList(
-            properties: CFDictionaryRef,
-            include_all_installed: u8,
-        ) -> CFArrayRef;
-        fn TISGetInputSourceProperty(
-            input_source: TISInputSourceRef,
-            property_key: CFStringRef,
-        ) -> CFTypeRef;
-        fn TISSelectInputSource(input_source: TISInputSourceRef) -> i32;
+        fn TISCopyCurrentKeyboardInputSource() -> CFRef;
+        fn TISCreateInputSourceList(properties: CFRef, include_all_installed: u8) -> CFRef;
+        fn TISGetInputSourceProperty(input_source: CFRef, property_key: CFRef) -> CFRef;
+        fn TISSelectInputSource(input_source: CFRef) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFNotificationCenterAddObserver(
-            center: CFNotificationCenterRef,
-            observer: *const c_void,
+            center: CFRef,
+            observer: CFRef,
             call_back: CFNotificationCallback,
-            name: CFStringRef,
-            object: *const c_void,
-            suspension_behavior: CFNotificationSuspensionBehavior,
+            name: CFRef,
+            object: CFRef,
+            suspension_behavior: i32,
         );
-        fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
+        fn CFNotificationCenterGetDistributedCenter() -> CFRef;
         fn CFNotificationCenterRemoveObserver(
-            center: CFNotificationCenterRef,
-            observer: *const c_void,
-            name: CFStringRef,
-            object: *const c_void,
+            center: CFRef,
+            observer: CFRef,
+            name: CFRef,
+            object: CFRef,
         );
-        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
-        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFStringGetCString(
-            the_string: CFStringRef,
-            buffer: *mut c_char,
-            buffer_size: CFIndex,
-            encoding: u32,
-        ) -> u8;
-        fn CFStringGetCStringPtr(the_string: CFStringRef, encoding: u32) -> *const c_char;
-        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFArrayGetCount(the_array: CFRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFRef, idx: CFIndex) -> CFRef;
+        fn CFRelease(cf: CFRef);
+        fn CFStringGetCString(s: CFRef, buf: *mut c_char, size: CFIndex, encoding: u32) -> u8;
+        fn CFStringGetCStringPtr(s: CFRef, encoding: u32) -> *const c_char;
+        fn CFStringGetLength(s: CFRef) -> CFIndex;
         fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     }
 
@@ -224,14 +187,14 @@ mod platform {
 
             let count = CFArrayGetCount(sources);
             for index in 0..count {
-                let source = CFArrayGetValueAtIndex(sources, index) as TISInputSourceRef;
-                let candidate = input_source_string_property(source, kTISPropertyInputSourceID);
-                if candidate.as_deref() != Some(source_id) {
+                let source = CFArrayGetValueAtIndex(sources, index);
+                if input_source_string_property(source, kTISPropertyInputSourceID).as_deref()
+                    != Some(source_id)
+                {
                     continue;
                 }
-
                 let status = TISSelectInputSource(source);
-                CFRelease(sources as CFTypeRef);
+                CFRelease(sources);
                 return if status == 0 {
                     Ok(())
                 } else {
@@ -241,7 +204,7 @@ mod platform {
                 };
             }
 
-            CFRelease(sources as CFTypeRef);
+            CFRelease(sources);
             Err(format!("enabled input source not found: {source_id}"))
         }
     }
@@ -251,37 +214,34 @@ mod platform {
         discard_marked_text: bool,
     ) {
         unsafe {
-            let Some(input_context) = text_input_context_for_window(window) else {
+            let Some(ctx) = text_input_context_for_window(window) else {
                 return;
             };
             if discard_marked_text {
-                let _: () = msg_send![input_context, discardMarkedText];
+                let _: () = msg_send![ctx, discardMarkedText];
             }
-            let Some(snapshot) = current_input_source_snapshot() else {
-                return;
-            };
-            if snapshot.source_id.is_empty() {
-                return;
+            if let Some(snapshot) = current_input_source_snapshot()
+                && !snapshot.source_id.is_empty()
+            {
+                let source_id = autoreleased_nsstring(&snapshot.source_id);
+                let _: () = msg_send![ctx, setSelectedKeyboardInputSource: source_id];
+                let _: () = msg_send![ctx, invalidateCharacterCoordinates];
             }
-
-            let source_id = autoreleased_nsstring(&snapshot.source_id);
-            let _: () = msg_send![input_context, setSelectedKeyboardInputSource: source_id];
-            let _: () = msg_send![input_context, invalidateCharacterCoordinates];
         }
     }
 
     pub(super) fn discard_text_input_context_marked_text(window: &gpui::Window) {
         unsafe {
-            let Some(input_context) = text_input_context_for_window(window) else {
+            let Some(ctx) = text_input_context_for_window(window) else {
                 return;
             };
-            let _: () = msg_send![input_context, discardMarkedText];
-            let _: () = msg_send![input_context, invalidateCharacterCoordinates];
+            let _: () = msg_send![ctx, discardMarkedText];
+            let _: () = msg_send![ctx, invalidateCharacterCoordinates];
         }
     }
 
     pub(super) struct InputModeChangeListener {
-        center: CFNotificationCenterRef,
+        center: CFRef,
         observer: *const NotificationObserver,
     }
 
@@ -296,7 +256,6 @@ mod platform {
                 if center.is_null() {
                     return None;
                 }
-
                 let observer = Arc::into_raw(Arc::new(NotificationObserver { sender }));
                 CFNotificationCenterAddObserver(
                     center,
@@ -304,9 +263,8 @@ mod platform {
                     input_source_changed,
                     kTISNotifySelectedKeyboardInputSourceChanged,
                     ptr::null(),
-                    CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY,
+                    DELIVER_IMMEDIATELY,
                 );
-
                 Some(Self { center, observer })
             }
         }
@@ -327,21 +285,19 @@ mod platform {
     }
 
     extern "C" fn input_source_changed(
-        _center: CFNotificationCenterRef,
+        _: CFRef,
         observer: *mut c_void,
-        _name: CFStringRef,
-        _object: *const c_void,
-        _user_info: CFDictionaryRef,
+        _: CFRef,
+        _: CFRef,
+        _: CFRef,
     ) {
         if observer.is_null() {
             return;
         }
-
         let observer = observer.cast::<NotificationObserver>();
         unsafe {
             Arc::increment_strong_count(observer);
-            let observer = Arc::from_raw(observer);
-            let _ = observer.sender.try_send(());
+            let _ = Arc::from_raw(observer).sender.try_send(());
         }
     }
 
@@ -352,111 +308,74 @@ mod platform {
     }
 
     unsafe fn current_input_source_snapshot() -> Option<InputSourceSnapshot> {
-        let source = unsafe { TISCopyCurrentKeyboardInputSource() };
-        if source.is_null() {
-            return None;
+        unsafe {
+            let source = TISCopyCurrentKeyboardInputSource();
+            if source.is_null() {
+                return None;
+            }
+            let snapshot = InputSourceSnapshot {
+                source_id: input_source_string_property(source, kTISPropertyInputSourceID)
+                    .unwrap_or_default(),
+                mode_id: input_source_string_property(source, kTISPropertyInputModeID)
+                    .unwrap_or_default(),
+                languages: input_source_languages(source),
+            };
+            CFRelease(source);
+            Some(snapshot)
         }
-
-        let source_id = unsafe { input_source_string_property(source, kTISPropertyInputSourceID) }
-            .unwrap_or_default();
-        let mode_id = unsafe { input_source_string_property(source, kTISPropertyInputModeID) }
-            .unwrap_or_default();
-        let languages = unsafe { input_source_languages(source) };
-        unsafe { CFRelease(source as CFTypeRef) };
-
-        Some(InputSourceSnapshot {
-            source_id,
-            mode_id,
-            languages,
-        })
     }
 
     unsafe fn text_input_context_for_window(window: &gpui::Window) -> Option<id> {
-        let window_handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
-        let RawWindowHandle::AppKit(handle) = window_handle.as_raw() else {
-            return None;
-        };
-
-        let ns_view = handle.ns_view.as_ptr() as id;
-        if ns_view == nil {
-            return None;
-        }
-
+        let ns_view = appkit_ns_view(window)?;
         let input_context: id = unsafe { msg_send![ns_view, inputContext] };
         (input_context != nil).then_some(input_context)
     }
 
-    #[allow(unexpected_cfgs)]
-    unsafe fn autoreleased_nsstring(value: &str) -> id {
-        let string = unsafe { NSString::alloc(nil).init_str(value) };
-        unsafe { msg_send![string, autorelease] }
+    unsafe fn input_source_string_property(source: CFRef, property_key: CFRef) -> Option<String> {
+        unsafe { cf_string_to_string(TISGetInputSourceProperty(source, property_key)) }
     }
 
-    unsafe fn input_source_string_property(
-        source: TISInputSourceRef,
-        property_key: CFStringRef,
-    ) -> Option<String> {
-        let value = unsafe { TISGetInputSourceProperty(source, property_key) } as CFStringRef;
-        unsafe { cf_string_to_string(value) }
-    }
-
-    unsafe fn input_source_languages(source: TISInputSourceRef) -> Vec<String> {
-        let array = unsafe { TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages) }
-            as CFArrayRef;
-        if array.is_null() {
-            return Vec::new();
-        }
-
-        let count = unsafe { CFArrayGetCount(array) };
-        let mut languages = Vec::with_capacity(count.max(0) as usize);
-        for index in 0..count {
-            let value = unsafe { CFArrayGetValueAtIndex(array, index) } as CFStringRef;
-            if let Some(language) = unsafe { cf_string_to_string(value) } {
-                languages.push(language);
+    unsafe fn input_source_languages(source: CFRef) -> Vec<String> {
+        unsafe {
+            let array = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
+            if array.is_null() {
+                return Vec::new();
             }
+            (0..CFArrayGetCount(array))
+                .filter_map(|i| cf_string_to_string(CFArrayGetValueAtIndex(array, i)))
+                .collect()
         }
-        languages
     }
 
-    unsafe fn cf_string_to_string(value: CFStringRef) -> Option<String> {
+    unsafe fn cf_string_to_string(value: CFRef) -> Option<String> {
         if value.is_null() {
             return None;
         }
-
-        let direct = unsafe { CFStringGetCStringPtr(value, K_CFSTRING_ENCODING_UTF8) };
-        if !direct.is_null() {
-            return Some(
-                unsafe { CStr::from_ptr(direct) }
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-
-        let length = unsafe { CFStringGetLength(value) };
-        let max_size =
-            unsafe { CFStringGetMaximumSizeForEncoding(length, K_CFSTRING_ENCODING_UTF8) };
-        if max_size < 0 {
-            return None;
-        }
-
-        let mut buffer = vec![0u8; max_size as usize + 1];
-        let ok = unsafe {
-            CFStringGetCString(
-                value,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as CFIndex,
+        unsafe {
+            let direct = CFStringGetCStringPtr(value, K_CFSTRING_ENCODING_UTF8);
+            if !direct.is_null() {
+                return Some(CStr::from_ptr(direct).to_string_lossy().into_owned());
+            }
+            let max_size = CFStringGetMaximumSizeForEncoding(
+                CFStringGetLength(value),
                 K_CFSTRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
-            return None;
+            );
+            if max_size < 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; max_size as usize + 1];
+            let ok = CFStringGetCString(
+                value,
+                buf.as_mut_ptr().cast(),
+                buf.len() as CFIndex,
+                K_CFSTRING_ENCODING_UTF8,
+            );
+            if ok == 0 {
+                return None;
+            }
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
         }
-
-        let nul = buffer
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(buffer.len());
-        Some(String::from_utf8_lossy(&buffer[..nul]).into_owned())
     }
 }
 

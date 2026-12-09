@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, MouseButton, Render, Subscription, Window, WindowControlArea, div, prelude::*,
+    Context, Entity, MouseButton, MouseDownEvent, Render, Subscription, Window, div, prelude::*,
     px, rgb,
 };
 
@@ -84,6 +84,7 @@ pub(crate) struct TerminalTabs {
 
 impl TerminalTabs {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, cli: CliOptions) -> Self {
+        crate::macos_ax::disable_native_titlebar_drag(window);
         let mut this = Self {
             cli,
             tabs: Vec::new(),
@@ -383,7 +384,13 @@ impl Render for TerminalTabs {
             .w_full()
             .h(CUSTOM_TITLE_BAR_HEIGHT)
             .bg(rgb(0x171a21))
-            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _cx| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                } else if event.click_count == 1 {
+                    window.start_window_move();
+                }
+            })
             .flex()
             .items_center()
             .gap_1()
@@ -423,6 +430,7 @@ impl Render for TerminalTabs {
                 .text_color(fg)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     this.update(cx, |this, cx| this.activate_tab_by_id(tab_id, window, cx));
+                    cx.stop_propagation();
                 })
                 .drag_over::<DraggedTab>(move |style, dragged: &DraggedTab, _, _| {
                     let Some(from) = tab_ids.iter().position(|&id| id == dragged.tab_id) else {
@@ -486,6 +494,7 @@ impl Render for TerminalTabs {
                     .text_color(rgb(0xa9b1c6))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         this.update(cx, |this, cx| this.open_new_tab(window, cx));
+                        cx.stop_propagation();
                     })
                     .child("+"),
             )

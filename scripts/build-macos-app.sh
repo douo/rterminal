@@ -29,9 +29,15 @@ if [[ "$AVAILABLE_CODESIGN_IDENTITIES" != *"$CODESIGN_IDENTITY"* ]]; then
     exit 1
 fi
 
+if [[ -z "${CI:-}" && -f "$ROOT_DIR/.env.local" ]]; then
+    # shellcheck source=/dev/null
+    source "$ROOT_DIR/.env.local"
+fi
+
 PROFILE="${PROFILE:-release}"
-TARGET_DIR="${TARGET_DIR:-$ROOT_DIR/target}"
+TARGET_DIR="${TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT_DIR/target}}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
+export CARGO_TARGET_DIR="$TARGET_DIR"
 APP_DIR="$DIST_DIR/$APP_BUNDLE_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"

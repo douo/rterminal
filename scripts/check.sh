@@ -11,7 +11,13 @@
 
 set -euo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if [[ -z "${CI:-}" && -f "$REPO_ROOT/.env.local" ]]; then
+  # shellcheck source=/dev/null
+  source "$REPO_ROOT/.env.local"
+fi
 
 FIX=0
 if [[ "${1:-}" == "--fix" ]]; then

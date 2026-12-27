@@ -49,7 +49,7 @@ impl Default for AutomationRules {
     fn default() -> Self {
         Self {
             rules: vec![AutomationRule {
-                key: "z".to_string(),
+                key: "x".to_string(),
                 modifiers: Modifiers::control(),
                 actions: vec![AutomationAction::SelectInputSource {
                     source_id: LATIN_INPUT_SOURCE_ID.to_string(),
@@ -74,10 +74,10 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_selects_the_latin_input_source() {
+    fn ctrl_x_selects_the_latin_input_source() {
         let actions = AutomationRules::default().actions_for_key_down(
             &keystroke(
-                "z",
+                "x",
                 Modifiers {
                     control: true,
                     ..Modifiers::none()
@@ -95,10 +95,26 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_z_does_not_match_the_tmux_prefix_rule() {
+    fn ctrl_z_does_not_match_the_tmux_prefix_rule() {
         let actions = AutomationRules::default().actions_for_key_down(
             &keystroke(
                 "z",
+                Modifiers {
+                    control: true,
+                    ..Modifiers::none()
+                },
+            ),
+            false,
+        );
+
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn ctrl_shift_x_does_not_match_the_tmux_prefix_rule() {
+        let actions = AutomationRules::default().actions_for_key_down(
+            &keystroke(
+                "x",
                 Modifiers {
                     control: true,
                     shift: true,
@@ -112,10 +128,10 @@ mod tests {
     }
 
     #[test]
-    fn repeated_ctrl_z_does_not_reselect_the_input_source() {
+    fn repeated_ctrl_x_does_not_reselect_the_input_source() {
         let actions = AutomationRules::default().actions_for_key_down(
             &keystroke(
-                "z",
+                "x",
                 Modifiers {
                     control: true,
                     ..Modifiers::none()

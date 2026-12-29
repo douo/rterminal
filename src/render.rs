@@ -757,7 +757,8 @@ impl Render for AgentTerminal {
         let row_render_cache = Arc::clone(&self.row_render_cache);
         let canvas_snapshot = Arc::clone(&snapshot);
 
-        let terminal_surface = div()
+        let mut terminal_surface = div()
+            .relative()
             .size_full()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
@@ -875,6 +876,90 @@ impl Render for AgentTerminal {
                 )
                 .size_full(),
             );
+
+        if let Some(active) = &self.active_image_paste {
+            let status_text = format!("{} · Esc / Ctrl+C to cancel", active.status_text);
+            terminal_surface = terminal_surface.child(
+                div()
+                    .absolute()
+                    .right_3()
+                    .bottom_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x41a1f0))
+                    .bg(rgba(0x141821ee))
+                    .text_color(rgb(0xe8eef8))
+                    .font_family(font_family.clone())
+                    .text_size(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_color(rgb(0x6aa8ff)).child("↑"))
+                    .child(status_text)
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x2d3442))
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_image_paste(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Cancel"),
+                    ),
+            );
+        } else if let Some(notice) = &self.image_paste_notice {
+            let border_color = if notice.is_error {
+                rgb(0xe05a5a)
+            } else {
+                rgb(0x3ba776)
+            };
+            let icon = if notice.is_error { "!" } else { "✓" };
+            let message = notice.message.clone();
+            terminal_surface = terminal_surface.child(
+                div()
+                    .absolute()
+                    .right_3()
+                    .bottom_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(rgba(0x141821ee))
+                    .text_color(rgb(0xe8eef8))
+                    .font_family(font_family.clone())
+                    .text_size(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_color(border_color).child(icon))
+                    .child(message)
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded(px(4.0))
+                            .text_color(rgb(0xa9b1c6))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_image_paste_notice(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
 
         let root = div()
             .id("agent-terminal")

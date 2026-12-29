@@ -8,7 +8,7 @@ use gpui::{
 use crate::cli::CliOptions;
 use crate::render::CUSTOM_TITLE_BAR_HEIGHT;
 use crate::snapshot_tab::SnapshotTab;
-use crate::terminal::{AgentTerminal, TerminalExitedEvent};
+use crate::terminal::{AgentTerminal, TabUploadStateChangedEvent, TerminalExitedEvent};
 
 const TRAFFIC_LIGHT_LEFT_GUTTER: gpui::Pixels = px(68.0);
 const MAX_TAB_TITLE_CHARS: usize = 28;
@@ -17,6 +17,7 @@ enum TerminalTabKind {
     Terminal {
         terminal: Entity<AgentTerminal>,
         _exit_subscription: Subscription,
+        _upload_state_subscription: Subscription,
     },
     Snapshot {
         snapshot: Entity<SnapshotTab>,
@@ -65,6 +66,13 @@ impl TerminalTab {
         match &self.kind {
             TerminalTabKind::Terminal { terminal, .. } => Some(terminal.clone()),
             TerminalTabKind::Snapshot { .. } => None,
+        }
+    }
+
+    fn is_uploading_image(&self, cx: &mut Context<TerminalTabs>) -> bool {
+        match &self.kind {
+            TerminalTabKind::Terminal { terminal, .. } => terminal.read(cx).is_input_locked(),
+            TerminalTabKind::Snapshot { .. } => false,
         }
     }
 }
@@ -136,11 +144,18 @@ impl TerminalTabs {
                 this.close_tab_by_id(tab_id, cx);
             },
         );
+        let upload_state_subscription = cx.subscribe(
+            &terminal,
+            |_this, _terminal, _event: &TabUploadStateChangedEvent, cx| {
+                cx.notify();
+            },
+        );
         self.push_tab(
             tab_id,
             TerminalTabKind::Terminal {
                 terminal,
                 _exit_subscription: exit_subscription,
+                _upload_state_subscription: upload_state_subscription,
             },
             window,
             cx,
@@ -408,6 +423,7 @@ impl Render for TerminalTabs {
             let tab_ids = Arc::clone(&tab_ids);
             let (bg, fg) = tab_colors(active);
 
+            let uploading = self.tabs[index].is_uploading_image(cx);
             let tab_content = if renaming {
                 div()
                     .px_1()
@@ -416,6 +432,13 @@ impl Render for TerminalTabs {
                     .rounded(px(4.0))
                     .bg(rgb(0x1a1d24))
                     .text_color(rgb(0xffffff))
+                    .child(title.clone())
+            } else if uploading {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_color(rgb(0x6aa8ff)).child("↑"))
                     .child(title.clone())
             } else {
                 div().child(title.clone())

@@ -41,6 +41,10 @@ use crate::input_log::InputLogger;
 use crate::input_mirror::InputLineMirror;
 use crate::keyboard::encode_keystroke;
 use crate::pty::{PtySession, PtyWriteHandle};
+use crate::remote_paste::{
+    ImagePastePayload, SshTarget, UploadCancelToken, UploadError, UploadProgressEvent,
+    detect_active_ssh_target, format_byte_size, format_paths_for_paste, upload_images_over_ssh,
+};
 use crate::render::{
     CUSTOM_TITLE_BAR_HEIGHT, RowRenderCache, STATUS_BAR_HEIGHT, TEXT_PADDING_X, TEXT_PADDING_Y,
     line_height_for, measure_cell_width,
@@ -69,6 +73,25 @@ const AX_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TerminalExitedEvent;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TabUploadStateChangedEvent;
+
+pub(crate) struct ActiveImagePaste {
+    pub(crate) id: u64,
+    pub(crate) host: String,
+    pub(crate) status_text: String,
+    pub(crate) ssh_pid: i32,
+    pub(crate) cancel: Arc<UploadCancelToken>,
+    _task: Task<()>,
+}
+
+pub(crate) struct ImagePasteNotice {
+    pub(crate) id: u64,
+    pub(crate) message: String,
+    pub(crate) is_error: bool,
+    _clear_task: Task<()>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct GridSize {
@@ -529,6 +552,9 @@ pub(crate) struct AgentTerminal {
     ax_initialized_view: Option<usize>,
     has_images: Arc<AtomicBool>,
     pub(crate) paste_guard_prompt_open: bool,
+    pub(crate) next_image_paste_id: u64,
+    pub(crate) active_image_paste: Option<ActiveImagePaste>,
+    pub(crate) image_paste_notice: Option<ImagePasteNotice>,
     pub(crate) debug: SharedDebugState,
     /// debug HTTP 是否真的在跑：为 false 时跳过每 batch 的整屏文本行重建（PERF-3）。
     debug_http_enabled: bool,
@@ -702,6 +728,9 @@ impl AgentTerminal {
             ax_initialized_view: None,
             has_images,
             paste_guard_prompt_open: false,
+            next_image_paste_id: 1,
+            active_image_paste: None,
+            image_paste_notice: None,
             debug,
             debug_http_enabled: debug_http_tab.is_some(),
             _debug_http_tab: debug_http_tab,
@@ -772,6 +801,10 @@ impl AgentTerminal {
                     }
                 }
                 let _ = this.update(cx, |this, cx| {
+                    if let Some(active) = this.active_image_paste.take() {
+                        active.cancel.cancel();
+                        cx.emit(TabUploadStateChangedEvent);
+                    }
                     this.debug.set_note(Some("shell exited".to_string()));
                     // 及时 try_wait 回收已退出子进程，防止僵尸堆积。
                     if let Some(child) = &this.child {
@@ -1348,12 +1381,278 @@ impl AgentTerminal {
     pub(crate) fn mark_enter_latency_first_paint(&mut self) {
         self.latency.mark_first_paint(self.input_logger.as_ref());
     }
+
+    pub(crate) fn is_input_locked(&self) -> bool {
+        self.active_image_paste.is_some()
+    }
+
+    pub(crate) fn active_ssh_target(&self) -> Option<SshTarget> {
+        #[cfg(unix)]
+        {
+            let fg_pgid = self.master.as_ref()?.lock().process_group_leader()?;
+            detect_active_ssh_target(fg_pgid)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn set_image_paste_notice(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        if is_error {
+            self.debug.set_error(message.clone());
+        } else {
+            self.debug.set_note(Some(message.clone()));
+        }
+        let notice_id = self.next_image_paste_id;
+        self.next_image_paste_id = self.next_image_paste_id.wrapping_add(1).max(1);
+        let ttl = if is_error {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        };
+        let clear_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .image_paste_notice
+                    .as_ref()
+                    .is_some_and(|n| n.id == notice_id)
+                {
+                    this.image_paste_notice = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.image_paste_notice = Some(ImagePasteNotice {
+            id: notice_id,
+            message,
+            is_error,
+            _clear_task: clear_task,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_image_paste_notice(&mut self, cx: &mut Context<Self>) {
+        if self.image_paste_notice.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_active_image_paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self.active_image_paste.take() else {
+            return false;
+        };
+        active.cancel.cancel();
+        cx.emit(TabUploadStateChangedEvent);
+        self.set_image_paste_notice(format!("Canceled upload to {}", active.host), false, cx);
+        true
+    }
+
+    pub(crate) fn start_remote_image_upload(
+        &mut self,
+        target: SshTarget,
+        payload: ImagePastePayload,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.active_image_paste.take() {
+            prev.cancel.cancel();
+        }
+        self.image_paste_notice = None;
+        self.selection.clear();
+        self.external_file_drag.finish();
+
+        let upload_id = self.next_image_paste_id;
+        self.next_image_paste_id = self.next_image_paste_id.wrapping_add(1).max(1);
+        let host = target.display_host.clone();
+        let ssh_pid = target.ssh_pid;
+        let item_noun = upload_item_label(&payload);
+        let cancel = Arc::new(UploadCancelToken::new());
+        let (progress_tx, progress_rx) = async_channel::unbounded();
+
+        let worker_target = target.clone();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_tx = progress_tx.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("agent-ssh-file-upload".to_string())
+            .spawn(move || {
+                let result =
+                    upload_images_over_ssh(&worker_target, payload, &worker_cancel, &worker_tx);
+                let _ = worker_tx.send_blocking(UploadProgressEvent::Finished(result));
+            });
+
+        if let Err(err) = spawn_result {
+            self.set_image_paste_notice(format!("Failed to start upload thread: {err}"), true, cx);
+            return;
+        }
+
+        let host_for_task = host.clone();
+        let noun_for_task = item_noun.clone();
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(event) = progress_rx.recv().await {
+                match event {
+                    UploadProgressEvent::Progress {
+                        current_index,
+                        total_count,
+                        sent_bytes,
+                        total_bytes,
+                    } => {
+                        let status = format_upload_progress(
+                            &host_for_task,
+                            &noun_for_task,
+                            current_index,
+                            total_count,
+                            sent_bytes,
+                            total_bytes,
+                        );
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                let Some(active) = this.active_image_paste.as_mut() else {
+                                    return false;
+                                };
+                                if active.id != upload_id {
+                                    return false;
+                                }
+                                active.status_text = status;
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    UploadProgressEvent::Finished(result) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this
+                                .active_image_paste
+                                .as_ref()
+                                .is_none_or(|a| a.id != upload_id)
+                            {
+                                return;
+                            }
+                            let Some(active) = this.active_image_paste.take() else {
+                                return;
+                            };
+                            cx.emit(TabUploadStateChangedEvent);
+
+                            match result {
+                                Ok(remote_paths) => {
+                                    let still_same_ssh = this
+                                        .active_ssh_target()
+                                        .is_some_and(|cur| cur.ssh_pid == active.ssh_pid);
+                                    if still_same_ssh {
+                                        let text = format_paths_for_paste(&remote_paths);
+                                        if !text.is_empty() {
+                                            this.input_mirror.insert_at_cursor(&text);
+                                            this.write_paste_input(&text);
+                                        }
+                                        let count = remote_paths.len();
+                                        let label = if count == 1 {
+                                            noun_for_task.clone()
+                                        } else {
+                                            format!("{count} files")
+                                        };
+                                        this.set_image_paste_notice(
+                                            format!("Pasted {label} to {}", active.host),
+                                            false,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.set_image_paste_notice(
+                                            "SSH session ended; remote paste aborted",
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(UploadError::Canceled) => {
+                                    cx.notify();
+                                }
+                                Err(UploadError::Failed(msg)) => {
+                                    this.set_image_paste_notice(msg, true, cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+
+        let initial_status = format!("Uploading {item_noun} to {host}...");
+        self.debug.set_note(Some(initial_status.clone()));
+        self.active_image_paste = Some(ActiveImagePaste {
+            id: upload_id,
+            host,
+            status_text: initial_status,
+            ssh_pid,
+            cancel,
+            _task: task,
+        });
+        cx.emit(TabUploadStateChangedEvent);
+        cx.notify();
+    }
+}
+
+fn upload_item_label(payload: &ImagePastePayload) -> String {
+    match payload {
+        ImagePastePayload::ClipboardBytes { .. } => "image".to_string(),
+        ImagePastePayload::LocalFiles(paths) if paths.len() == 1 => paths[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| {
+                if name.chars().count() <= 24 {
+                    name.to_string()
+                } else {
+                    let prefix: String = name.chars().take(21).collect();
+                    format!("{prefix}...")
+                }
+            })
+            .unwrap_or_else(|| "file".to_string()),
+        ImagePastePayload::LocalFiles(paths) => format!("{} files", paths.len()),
+    }
+}
+
+fn format_upload_progress(
+    host: &str,
+    item_label: &str,
+    current_index: usize,
+    total_count: usize,
+    sent_bytes: usize,
+    total_bytes: usize,
+) -> String {
+    let pct = if total_bytes > 0 {
+        ((sent_bytes.min(total_bytes) as f64 / total_bytes as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    let size_part = format!(
+        "{pct}% · {} / {}",
+        format_byte_size(sent_bytes),
+        format_byte_size(total_bytes)
+    );
+    if total_count > 1 {
+        format!("Uploading {current_index}/{total_count} to {host} ({size_part})")
+    } else {
+        format!("Uploading {item_label} to {host} ({size_part})")
+    }
 }
 
 impl EventEmitter<TerminalExitedEvent> for AgentTerminal {}
+impl EventEmitter<TabUploadStateChangedEvent> for AgentTerminal {}
 
 impl Drop for AgentTerminal {
     fn drop(&mut self) {
+        if let Some(active) = self.active_image_paste.take() {
+            active.cancel.cancel();
+        }
         if let Some(child) = &self.child {
             let mut child = child.lock();
             let _ = child.kill();

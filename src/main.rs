@@ -12,6 +12,7 @@ mod input_mirror;
 mod keyboard;
 mod macos_ax;
 mod pty;
+mod remote_paste;
 mod render;
 mod sixel;
 mod snapshot_tab;

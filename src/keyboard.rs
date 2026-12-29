@@ -356,6 +356,30 @@ pub(crate) fn is_select_all_shortcut(keystroke: &gpui::Keystroke) -> bool {
         && keystroke.key.eq_ignore_ascii_case("a")
 }
 
+/// Cancel an in-progress remote image upload while the tab's input is locked.
+pub(crate) fn is_upload_cancel_shortcut(keystroke: &gpui::Keystroke) -> bool {
+    let m = keystroke.modifiers;
+    if m.platform || m.alt || m.shift || m.function {
+        return false;
+    }
+    (!m.control && keystroke.key.eq_ignore_ascii_case("escape"))
+        || (m.control && keystroke.key.eq_ignore_ascii_case("c"))
+}
+
+/// Shortcuts allowed to bubble up to `TerminalTabs` / the OS while this tab's
+/// PTY input is locked during a remote image upload (switching/creating/closing
+/// tabs, quitting, etc.). Mutating shortcuts such as Cmd+V / Cmd+A stay blocked.
+pub(crate) fn should_pass_through_while_input_locked(keystroke: &gpui::Keystroke) -> bool {
+    if is_paste_shortcut(keystroke) || is_select_all_shortcut(keystroke) {
+        return false;
+    }
+    let m = keystroke.modifiers;
+    if is_platform_shortcut(m) {
+        return true;
+    }
+    m.control && !m.platform && !m.alt && !m.function && keystroke.key.eq_ignore_ascii_case("tab")
+}
+
 pub(crate) fn is_zoom_in_shortcut(keystroke: &gpui::Keystroke) -> bool {
     is_platform_key_or_char(keystroke, &["=", "equal", "plus", "+"], &["=", "+"])
 }
@@ -625,5 +649,62 @@ mod tests {
             ),
             Some(b"\x1b[97:65;2;65u".to_vec())
         );
+    }
+
+    #[test]
+    fn upload_cancel_shortcut_matches_only_esc_and_ctrl_c() {
+        assert!(is_upload_cancel_shortcut(&ks(
+            "escape",
+            None,
+            gpui::Modifiers::none()
+        )));
+        assert!(is_upload_cancel_shortcut(&ctrl("c")));
+        assert!(!is_upload_cancel_shortcut(&ctrl("b")));
+        assert!(!is_upload_cancel_shortcut(&ks(
+            "c",
+            None,
+            gpui::Modifiers::command()
+        )));
+        assert!(!is_upload_cancel_shortcut(&ks(
+            "escape",
+            None,
+            gpui::Modifiers::shift()
+        )));
+    }
+
+    #[test]
+    fn locked_input_passes_tab_switching_shortcuts_and_blocks_terminal_input() {
+        let cmd = gpui::Modifiers::command();
+        let cmd_shift = gpui::Modifiers {
+            platform: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        };
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        };
+
+        // Tab & app shortcuts must keep working while current tab is locked
+        assert!(should_pass_through_while_input_locked(&ks("1", None, cmd)));
+        assert!(should_pass_through_while_input_locked(&ks("t", None, cmd)));
+        assert!(should_pass_through_while_input_locked(&ks("w", None, cmd)));
+        assert!(should_pass_through_while_input_locked(&ks(
+            "]", None, cmd_shift
+        )));
+        assert!(should_pass_through_while_input_locked(&ctrl("tab")));
+        assert!(should_pass_through_while_input_locked(&ks(
+            "tab", None, ctrl_shift
+        )));
+
+        // Mutating shortcuts and regular PTY input must stay blocked
+        assert!(!should_pass_through_while_input_locked(&ks("v", None, cmd)));
+        assert!(!should_pass_through_while_input_locked(&ks("a", None, cmd)));
+        assert!(!should_pass_through_while_input_locked(&ks(
+            "v", None, ctrl_shift
+        )));
+        assert!(!should_pass_through_while_input_locked(&ctrl("b")));
+        assert!(!should_pass_through_while_input_locked(&plain("x")));
     }
 }

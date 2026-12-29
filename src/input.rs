@@ -19,9 +19,14 @@ use crate::grid_cells::{
 };
 use crate::keyboard::{
     KittyKeyEventType, encode_keystroke_with_mode, is_paste_shortcut, is_select_all_shortcut,
-    is_zoom_in_shortcut, is_zoom_out_shortcut, should_defer_to_text_input,
+    is_upload_cancel_shortcut, is_zoom_in_shortcut, is_zoom_out_shortcut,
+    should_defer_to_text_input, should_pass_through_while_input_locked,
 };
 use crate::macos_ax::NativeAxInputState;
+use crate::remote_paste::{
+    ImagePastePayload, all_existing_regular_files, extract_clipboard_image_payload,
+    format_paths_for_paste, save_local_clipboard_image,
+};
 use crate::render::{
     STATUS_BAR_HEIGHT, TEXT_PADDING_X, measure_text_width, terminal_content_padding_y,
 };
@@ -187,6 +192,10 @@ impl InputHandler for AgentTerminalInputHandler {
         cx: &mut App,
     ) {
         self.terminal.update(cx, |terminal, cx| {
+            if terminal.is_input_locked() {
+                terminal.ime_marked_text = None;
+                return;
+            }
             terminal.ensure_snapshot_fresh();
             // 这里**必须**丢弃而不是提交：输入法正在提交最终文本，它就在下面的 `text`
             // 参数里，再提交一次 marked text 会变成双重插入。
@@ -245,6 +254,10 @@ impl InputHandler for AgentTerminalInputHandler {
         cx: &mut App,
     ) {
         self.terminal.update(cx, |terminal, cx| {
+            if terminal.is_input_locked() {
+                terminal.ime_marked_text = None;
+                return;
+            }
             terminal
                 .trace_input_with(|| format!("ime replace_and_mark_text len={}", new_text.len()));
             terminal.log_input_event_with("ime_replace_and_mark_text", || {
@@ -262,6 +275,10 @@ impl InputHandler for AgentTerminalInputHandler {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
         self.terminal.update(cx, |terminal, cx| {
+            if terminal.is_input_locked() {
+                terminal.ime_marked_text = None;
+                return;
+            }
             // NSTextInputClient 规定 unmarkText 要"把 marked text 作为正常文本插入"，
             // 不是丢弃。某些输入法（以及切换输入源、系统强制结束组合）走的正是这条路收尾。
             let committed = terminal.commit_ime_marked_text();
@@ -520,6 +537,10 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            cx.stop_propagation();
+            return;
+        }
         if self
             .external_file_drag
             .should_suppress_mouse_move(event.pressed_button)
@@ -585,6 +606,10 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            cx.stop_propagation();
+            return;
+        }
         let mode = *self.term.mode();
         let (x_steps, y_steps) = self.scroll_steps(event);
         if (x_steps == 0 && y_steps == 0) || event.modifiers.shift {
@@ -618,7 +643,22 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            self.external_file_drag.finish();
+            return Self::stop_and_notify(cx);
+        }
         self.commit_marked_text_before_external_input(window, cx);
+        if all_existing_regular_files(paths.paths())
+            && let Some(target) = self.active_ssh_target()
+        {
+            self.external_file_drag.finish();
+            self.start_remote_image_upload(
+                target,
+                ImagePastePayload::LocalFiles(paths.paths().to_vec()),
+                cx,
+            );
+            return Self::stop_and_notify(cx);
+        }
         self.write_dropped_paths_input(paths);
         self.external_file_drag.finish();
         Self::stop_and_notify(cx);
@@ -681,6 +721,13 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            self.external_file_drag.finish();
+            self.focus_activation_mouse
+                .should_suppress_mouse_down(event.first_mouse, event.button);
+            window.focus(&self.focus_handle, cx);
+            return Self::stop_and_notify(cx);
+        }
         self.external_file_drag.finish();
         self.restore_focus_and_ime_context(window, cx);
         self.last_mouse_report = None;
@@ -734,6 +781,12 @@ impl AgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            self.focus_activation_mouse
+                .should_suppress_mouse_up(event.button);
+            cx.stop_propagation();
+            return;
+        }
         if self
             .external_file_drag
             .should_suppress_mouse_up(event.button)
@@ -900,7 +953,47 @@ impl AgentTerminal {
         self.mark_local_key_activity();
         self.debug.record_key_event();
         self.commit_marked_text_before_external_input(window, cx);
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+
+        let ssh_target = self.active_ssh_target();
+        if let Some(image_payload) = extract_clipboard_image_payload(&item, ssh_target.is_some()) {
+            if let Some(target) = ssh_target {
+                self.start_remote_image_upload(target, image_payload, cx);
+                return;
+            }
+            match image_payload {
+                ImagePastePayload::LocalFiles(paths) => {
+                    let strings: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    let text = format_paths_for_paste(&strings);
+                    if !text.is_empty() {
+                        self.input_mirror.insert_at_cursor(&text);
+                        self.write_paste_input(&text);
+                    }
+                    return;
+                }
+                ImagePastePayload::ClipboardBytes { format, bytes } => {
+                    match save_local_clipboard_image(format, bytes) {
+                        Ok(path) => {
+                            let text =
+                                format_paths_for_paste(&[path.to_string_lossy().into_owned()]);
+                            self.input_mirror.insert_at_cursor(&text);
+                            self.write_paste_input(&text);
+                        }
+                        Err(err) => {
+                            self.set_image_paste_notice(err, true, cx);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        let Some(text) = item.text() else {
             return;
         };
         if let Some(risk) = evaluate_paste_risk(&text) {
@@ -969,6 +1062,28 @@ impl AgentTerminal {
                 "input_cursor_utf16": self.input_mirror.cursor_utf16(),
             })
         });
+
+        if self.is_input_locked() {
+            if is_upload_cancel_shortcut(&event.keystroke) {
+                self.cancel_active_image_paste(cx);
+                return Self::stop_and_notify(cx);
+            }
+            if is_zoom_in_shortcut(&event.keystroke) {
+                self.debug.record_key_event();
+                self.adjust_font_size(px(FONT_SIZE_STEP), window);
+                return Self::stop_and_notify(cx);
+            }
+            if is_zoom_out_shortcut(&event.keystroke) {
+                self.debug.record_key_event();
+                self.adjust_font_size(px(-FONT_SIZE_STEP), window);
+                return Self::stop_and_notify(cx);
+            }
+            if should_pass_through_while_input_locked(&event.keystroke) {
+                return;
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         self.run_key_down_automations(event, window, cx);
 
@@ -1121,6 +1236,10 @@ impl AgentTerminal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_input_locked() {
+            cx.stop_propagation();
+            return;
+        }
         let terminal_mode = *self.term.mode();
         if !terminal_mode.contains(TermMode::REPORT_EVENT_TYPES) {
             return;
@@ -1188,6 +1307,8 @@ impl AgentTerminal {
         self.ensure_snapshot_fresh();
         let skip_reason = if self.snapshot.alt_screen {
             Some("alt_screen")
+        } else if self.is_input_locked() {
+            Some("image_upload_locked")
         } else if self.ime_marked_text.is_some() {
             self.trace_input("ax override skipped during ime composition");
             Some("ime_composing")
